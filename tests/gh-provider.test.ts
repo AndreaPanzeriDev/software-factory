@@ -246,6 +246,48 @@ describe("GhGitHubProvider writes", () => {
     expect(gh.calls.filter((args) => queryOf(args).includes("fields(first:50)"))).toHaveLength(1);
     await expect(github.setProjectStatus({ issueNumber: 9, status: "Missing" }, operation)).rejects.toMatchObject({ code: "project_status_unknown" });
   });
+
+  it("keeps digit-only status option IDs as strings in GraphQL variables", async () => {
+    const { gh, github } = provider((args) => {
+      const query = queryOf(args);
+      if (query.startsWith("query($owner:String!,$number:Int!){repositoryOwner")) {
+        return jsonReply({
+          data: {
+            repositoryOwner: {
+              projectV2: {
+                id: "P1",
+                fields: { nodes: [{ id: "F1", name: "Status", options: [{ id: "98236657", name: "Done" }] }] },
+              },
+            },
+          },
+        });
+      }
+      if (query.includes("node(id:$content)")) {
+        return jsonReply({
+          data: {
+            node: {
+              projectItems: {
+                nodes: [{ id: "I1", project: { id: "P1" }, fieldValueByName: { name: "Pull Request" } }],
+              },
+            },
+          },
+        });
+      }
+      if (query.includes("updateProjectV2ItemFieldValue")) return jsonReply({ data: { projectV2Item: { id: "I1" } } });
+      if (args[0] === "api" && args[1]?.startsWith("repos/")) return jsonReply({ node_id: "N1" });
+      return jsonReply({});
+    });
+
+    await github.setProjectStatus({ issueNumber: 9, status: "Done" }, operation);
+
+    const lookup = gh.calls.find((args) => queryOf(args).includes("repositoryOwner"))!;
+    expect(lookup[lookup.indexOf("number=7") - 1]).toBe("-F");
+    expect(lookup[lookup.indexOf("owner=acme") - 1]).toBe("-f");
+    const update = gh.calls.find((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))!;
+    const optionIndex = update.indexOf("option=98236657");
+    expect(optionIndex).toBeGreaterThan(-1);
+    expect(update[optionIndex - 1]).toBe("-f");
+  });
 });
 
 describe("GhGitHubProvider failures", () => {
