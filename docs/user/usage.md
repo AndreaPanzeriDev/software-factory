@@ -47,15 +47,25 @@ Human gates:
 
 ## GitHub Project board
 
-The project board has five canonical `Status` columns, configured by `factory onboard`:
+The factory uses five logical `Status` stages. By default they would be named `Backlog`,
+`Ready`, `In Progress`, `Review`, `Done`, but `factory onboard` maps them to **your existing
+Project columns** (stored as GitHub option IDs in `.factory/project.json`) so you can keep
+your own column names:
 
-| Column | Meaning |
-| --- | --- |
-| `Backlog` | Tasks you create and refine. The factory never picks them up while they stay here. |
-| `Ready` | Tasks the factory should pick up. Dragging a card here (or running `factory ready`) is the explicit human authorization. |
-| `In Progress` | Set automatically when the factory starts the run; the card stays here through preview and local approval. |
-| `Pull Request` | Set automatically when the production pull request is opened for the end user. The temporary PR toward `test` does not move the card. |
-| `Done` | Set only after the end user merges the production pull request and the Core verifies the merge. |
+| Default column | Factory stage | Meaning |
+| --- | --- | --- |
+| `Backlog` | `backlog` | Tasks you create and refine. The factory never picks them up while they stay in the mapped backlog column. |
+| `Ready` | `ready` | Tasks the factory should pick up. Dragging a card here (or running `factory ready`) is the explicit human authorization. |
+| `In Progress` | `in_progress` | Set automatically when the factory starts the run; the card stays here through preview and local approval. |
+| `Review` | `review` | Set automatically when the production pull request is opened for the end user. The temporary PR toward `test` does not move the card. A legacy `Pull Request` column is also recognized as this stage. |
+| `Done` | `done` | Set only after the end user merges the production pull request and the Core verifies the merge. |
+
+Onboarding lists the board's actual `Status` options and asks which existing column belongs
+to each factory stage. If a stage has no column, it asks to create one, proposing the default
+name above while letting you type any name. Existing columns are never renamed, reordered or
+deleted, and extra columns are left untouched. Because the mapping stores option IDs, renaming
+a mapped column on GitHub later keeps working; if a mapped option is deleted or recreated,
+the factory stops with a clear error until `factory onboard` is rerun.
 
 Keep a worker loop running to make the board drive the factory:
 
@@ -63,15 +73,16 @@ Keep a worker loop running to make the board drive the factory:
 factory worker --every 60
 ```
 
-Each pass reads the cards in `Ready`, imports any missing issue (title, body and
-`- [ ]` acceptance checklist), starts the run and moves the card to `In Progress`.
-An item in `Ready` that cannot start (for example it lacks acceptance criteria) stays
-in `Ready` with an explanatory comment; fix it and the next pass picks it up. A failed
-run stays in `In Progress` with a failure comment: move the card back to `Ready` to
-retry (or to `Backlog` to refine it). The worker also observes runs waiting for the
-production merge and moves merged cards to `Done`; it never merges a pull request
-itself. Without the loop, explicit `factory work` commands still update the card
-status, but a manual drag to `Ready` is not observed until the next worker pass.
+Each pass reads the cards in the mapped `ready` column, imports any missing issue (title,
+body and `- [ ]` acceptance checklist), starts the run and moves the card to the mapped
+`in_progress` column. An item in `ready` that cannot start (for example it lacks acceptance
+criteria) stays in `ready` with an explanatory comment; fix it and the next pass picks it
+up. A failed run stays in `in_progress` with a failure comment: move the card back to the
+mapped `ready` column to retry (or to the mapped backlog column to refine it). The worker
+also observes runs waiting for the production merge and moves merged cards to the mapped
+`done` column; it never merges a pull request itself. Without the loop, explicit `factory
+work` commands still update the card status, but a manual drag to `ready` is not observed
+until the next worker pass.
 
 ### Existing Project, board or local configuration
 
@@ -81,15 +92,19 @@ in the installation guide for the full procedure. Key points:
 
 - Target the existing Project explicitly with `factory onboard --github-project <number>`;
   do not rely on title matching in `--yes` mode. `factory setup --github-project <number>`
-  alone does **not** update board columns.
+  alone does **not** inspect or map board columns.
 - `onboard` rewrites local `.factory` files (and may commit/push with default flags) — use
-  `--no-commit --skip-verify-run` and review diffs, or rename/add/reorder the `Status` options
-  manually on GitHub if you only want to change the board.
-- Stop the worker loop during migration: cards in `Todo` become `Ready` under the same
-  option id and can start immediately if a worker is running.
-- The worker queues only from board `Ready` (not from old DB `ready_authorized_at` alone),
-  while `factory work --issue <n> --authorize` remains an explicit override that can start
-  a Backlog card directly.
+  `--no-commit --skip-verify-run` and review diffs.
+- During onboarding, existing columns are preserved untouched. You are asked which column
+  corresponds to each factory stage (`backlog`, `ready`, `in_progress`, `review`, `done`);
+  missing stages are created with the default names (`Backlog`, `Ready`, `In Progress`,
+  `Review`, `Done`), editable at the prompt. The mapping is saved as GitHub option IDs in
+  `.factory/project.json`, so any existing column name works and later renames keep working.
+- Stop the worker loop during migration: cards in whichever column you map to `ready`
+  become runnable immediately if a worker is running.
+- The worker queues only from the mapped `ready` column (not from old DB
+  `ready_authorized_at` alone), while `factory work --issue <n> --authorize` remains an
+  explicit override that can start a card directly.
 
 ## Prepare work
 
@@ -139,12 +154,13 @@ an open question batch on your PC: answer with `factory questions` and
 those answers. When you agree with the draft, approve it:
 
 ```sh
-factory intake approve --work-item <work-item-id> --backlog-status Backlog
+factory intake approve --work-item <work-item-id>
+# optional: place it in a different mapped stage, e.g. --backlog-status backlog
 ```
 
-The issue is created on GitHub and placed in the `Backlog` column. When you are
-ready to have the factory work on it, move its card to `Ready` on the board (with the
-worker loop active) or run:
+The issue is created on GitHub and placed in the column mapped to the `backlog` stage.
+When you are ready to have the factory work on it, move its card to the column mapped to
+`ready` on the board (with the worker loop active) or run:
 
 ```sh
 factory ready --work-item <work-item-id>
@@ -152,9 +168,9 @@ factory ready --work-item <work-item-id>
 factory ready --issue 42
 ```
 
-`factory ready` authorizes the item locally and moves its card to `Ready`. If you
-want to start a run immediately instead of waiting for the next worker pass, use
-`factory work --issue 42 --authorize`.
+`factory ready` authorizes the item locally and moves its card to the mapped `ready`
+column. If you want to start a run immediately instead of waiting for the next worker
+pass, use `factory work --issue 42 --authorize`.
 
 ### Option C — plan a larger change into tickets
 
@@ -164,9 +180,9 @@ factory plan approve --plan <plan-id>
 factory plan publish --plan <plan-id>
 ```
 
-`publish` creates one GitHub issue per ticket in dependency order, in the `Backlog`
-column. It never authorizes Ready; move the tickets you want to run to `Ready` (or
-run `factory ready` for them).
+`publish` creates one GitHub issue per ticket in dependency order, in the column mapped
+to `backlog`. It never authorizes ready; move the tickets you want to run to the column
+mapped to `ready` (or run `factory ready` for them).
 
 ### Option D — research documentation
 
@@ -380,7 +396,8 @@ With `mode: "direct_merge"` the Core merges locally into `test`, pushes and veri
 The test branch is always reached before any production pull request.
 
 When the production pull request is ready, `work` stops at `awaiting_master_merge`,
-prints the PR URL in `next`, and moves the board card to `Pull Request`.
+prints the PR URL in `next`, and moves the board card to the column mapped to `review`
+(default `Review`; a legacy `Pull Request` column also works when no mapping exists).
 
 ### Human gate 3 — merge production
 
@@ -393,8 +410,8 @@ factory work --run <run-id>
 
 The Core confirms the pull request is merged, fetches the production branch, verifies
 the merge commit is reachable from `origin/<production>`, records the approval and
-moves the run and board card to `done` / `Done`. If someone else pushed to production,
-the fetch and ancestry check still apply.
+moves the run and board card to `done` / the column mapped to `done` (default `Done`).
+If someone else pushed to production, the fetch and ancestry check still apply.
 
 ## Running without supervision (`worker`)
 
@@ -404,13 +421,13 @@ One scheduling pass:
 factory worker
 ```
 
-It reads the GitHub Project cards in `Ready`, imports and authorizes their issues
-(up to `execution.max_concurrent_runs` new runs per pass), drives each until its next
-human gate or failure, and moves the card to `In Progress` as soon as the run starts.
-It also completes runs whose production pull request was merged, verifying the merge
-on the production branch and moving those cards to `Done`. Every outcome is posted
-as an idempotent status comment on the GitHub issue. It never approves local work and
-never merges a pull request.
+It reads the GitHub Project cards in the column mapped to `ready`, imports and authorizes
+their issues (up to `execution.max_concurrent_runs` new runs per pass), drives each until
+its next human gate or failure, and moves the card to the mapped `in_progress` column as
+soon as the run starts. It also completes runs whose production pull request was merged,
+verifying the merge on the production branch and moving those cards to the mapped `done`
+column. Every outcome is posted as an idempotent status comment on the GitHub issue. It
+never approves local work and never merges a pull request.
 
 Repeat passes with a pause:
 

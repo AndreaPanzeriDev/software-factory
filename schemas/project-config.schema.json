@@ -29,7 +29,8 @@
           "required": ["owner", "number"],
           "properties": {
             "owner": { "$ref": "common.schema.json#/$defs/nonEmptyString" },
-            "number": { "type": "integer", "minimum": 1 }
+            "number": { "type": "integer", "minimum": 1 },
+            "status_columns": { "$ref": "#/$defs/statusColumns" }
           }
         }
       }
@@ -218,6 +219,18 @@
     }
   },
   "$defs": {
+    "statusColumns": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backlog", "ready", "in_progress", "review", "done"],
+      "properties": {
+        "backlog": { "$ref": "common.schema.json#/$defs/id" },
+        "ready": { "$ref": "common.schema.json#/$defs/id" },
+        "in_progress": { "$ref": "common.schema.json#/$defs/id" },
+        "review": { "$ref": "common.schema.json#/$defs/id" },
+        "done": { "$ref": "common.schema.json#/$defs/id" }
+      }
+    },
     "roleName": {
       "type": "string",
       "enum": [

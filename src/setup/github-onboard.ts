@@ -1,5 +1,11 @@
 import { FactoryError } from "../errors/factory-error.js";
-import { PROJECT_STATUS, PROJECT_STATUS_ALIASES, PROJECT_STATUS_OPTIONS } from "../projects/project-status.js";
+import {
+  PROJECT_STATUS_OPTION_BY_STATUS,
+  PROJECT_STATUS_ORDER,
+  statusColumnNameCandidates,
+  type ProjectStatus,
+  type StatusColumns,
+} from "../projects/project-status.js";
 import type { CommandRunner } from "./command-runner.js";
 
 export async function ghAuthScopes(runner: CommandRunner): Promise<{ loggedIn: boolean; scopes: string[]; hasProjectScope: boolean }> {
@@ -154,6 +160,13 @@ export function parseCreatedProjectNumber(stdout: string): number {
   return Number(urlMatch[1]);
 }
 
+interface ExistingStatusOption {
+  id: string;
+  name: string;
+  color: string;
+  description: string;
+}
+
 interface StatusOptionInput {
   id?: string;
   name: string;
@@ -161,12 +174,24 @@ interface StatusOptionInput {
   description: string;
 }
 
-export async function ensureProjectStatusOptions(
-  runner: CommandRunner,
-  owner: string,
-  number: number,
-): Promise<ProjectNode> {
-  let project = await getProject(runner, owner, number);
+export interface StatusColumnPrompter {
+  select(promptText: string, choices: Array<{ value: string; label: string }>): Promise<string>;
+  input(question: string, defaultValue?: string): Promise<string>;
+}
+
+export interface EnsureStatusColumnsInput {
+  /** Explicit stage overrides from CLI flags (option ID or Status column name). */
+  overrides?: Partial<Record<ProjectStatus, string>>;
+  /** Mapping saved in `.factory/project.json`; reused when its option ID still exists. */
+  existingMapping?: Partial<StatusColumns>;
+  interactive: boolean;
+  prompt?: StatusColumnPrompter;
+}
+
+function statusOptions(project: ProjectNode, number: number): {
+  fieldId: string;
+  existing: ExistingStatusOption[];
+} {
   const statusField = project.fields.nodes.find((field) => field.name === "Status" && field.options);
   if (!statusField?.id || !statusField.options) {
     throw new FactoryError({
@@ -174,62 +199,197 @@ export async function ensureProjectStatusOptions(
       message: `GitHub Project #${number} has no Status single-select field. Add a Status field on GitHub or choose another Project.`,
     });
   }
+  return {
+    fieldId: statusField.id,
+    existing: statusField.options.map((option) => ({
+      id: option.id,
+      name: option.name,
+      color: option.color,
+      description: option.description ?? "",
+    })),
+  };
+}
 
-  const existing = statusField.options.map((option) => ({
-    id: option.id,
-    name: option.name,
-    color: option.color,
-    description: option.description ?? "",
-  }));
-  const byName = new Map(existing.map((option) => [option.name, option]));
-  const consumed = new Set<string>();
-  const canonical: StatusOptionInput[] = [];
-  for (const desired of PROJECT_STATUS_OPTIONS) {
-    let current = byName.get(desired.name);
-    if (!current && desired.name === PROJECT_STATUS.ready) {
-      // The default GitHub template calls this column Todo: keep its id so
-      // existing cards move to Ready instead of losing their Status.
-      for (const [alias, target] of Object.entries(PROJECT_STATUS_ALIASES)) {
-        if (target !== desired.name) continue;
-        const candidate = byName.get(alias);
-        if (candidate) {
-          current = candidate;
-          consumed.add(candidate.name);
-          break;
-        }
+/**
+ * Maps the five factory stages to the actual options of the user's Project Status
+ * field, preserving every existing option ID/name/color/order. Missing columns are
+ * created (after asking for their name interactively) with the factory defaults.
+ */
+export async function ensureStatusColumns(
+  runner: CommandRunner,
+  owner: string,
+  number: number,
+  input: EnsureStatusColumnsInput,
+): Promise<StatusColumns> {
+  let project = await getProject(runner, owner, number);
+  let field = statusOptions(project, number);
+  const existing = field.existing;
+  const assignedIds = new Set<string>();
+  const selected = new Map<ProjectStatus, { id?: string; name: string }>();
+  const newOptions: StatusOptionInput[] = [];
+
+  const claimExisting = (stage: ProjectStatus, option: ExistingStatusOption): void => {
+    if (assignedIds.has(option.id)) {
+      throw new FactoryError({
+        code: "onboard_status_columns_duplicate",
+        message: `GitHub Status column "${option.name}" cannot be mapped to more than one factory stage`,
+        details: { stage, optionId: option.id, optionName: option.name },
+      });
+    }
+    assignedIds.add(option.id);
+    selected.set(stage, { id: option.id, name: option.name });
+  };
+
+  const scheduleNew = (stage: ProjectStatus, rawName: string): void => {
+    const name = rawName.trim();
+    if (!name) {
+      throw new FactoryError({
+        code: "onboard_status_column_name_missing",
+        message: `The new "${stage}" column needs a name`,
+        details: { stage },
+      });
+    }
+    if (existing.some((option) => option.name.toLowerCase() === name.toLowerCase())
+      || newOptions.some((option) => option.name.toLowerCase() === name.toLowerCase())) {
+      throw new FactoryError({
+        code: "onboard_status_column_name_conflict",
+        message: `A GitHub Status column named "${name}" already exists; choose it instead of creating a new one`,
+        details: { stage, name },
+      });
+    }
+    const defaults = PROJECT_STATUS_OPTION_BY_STATUS[stage];
+    newOptions.push({ name, color: defaults.color, description: defaults.description });
+    selected.set(stage, { name });
+  };
+
+  for (const stage of PROJECT_STATUS_ORDER) {
+    const defaultName = PROJECT_STATUS_OPTION_BY_STATUS[stage].name;
+    const override = input.overrides?.[stage]?.trim();
+    if (override) {
+      const match = existing.find((option) => option.id === override)
+        ?? existing.find((option) => option.name === override);
+      if (match) {
+        claimExisting(stage, match);
+        continue;
+      }
+      scheduleNew(stage, override);
+      continue;
+    }
+    const savedId = input.existingMapping?.[stage];
+    if (savedId) {
+      const saved = existing.find((option) => option.id === savedId);
+      if (saved) {
+        claimExisting(stage, saved);
+        continue;
       }
     }
-    if (current) consumed.add(current.name);
-    canonical.push({
-      ...(current ? { id: current.id } : {}),
-      name: desired.name,
-      color: desired.color,
-      description: desired.description,
-    });
-  }
-  // Never delete a custom option or its item assignments; place it after the
-  // canonical workflow columns instead.
-  const extras: StatusOptionInput[] = existing
-    .filter((option) => !consumed.has(option.name))
-    .map((option) => ({ id: option.id, name: option.name, color: option.color, description: option.description }));
-  const targetOptions: StatusOptionInput[] = [...canonical, ...extras];
-  const matches = existing.length === targetOptions.length
-    && existing.every((option, index) => {
-      const target = targetOptions[index]!;
-      return option.name === target.name
-        && option.color === target.color
-        && option.description === target.description
-        && (target.id === undefined || option.id === target.id);
-    });
-  if (matches) return project;
 
-  await runGhGraphql(
-    runner,
-    "mutation($fieldId:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!){updateProjectV2Field(input:{fieldId:$fieldId,singleSelectOptions:$options}){projectV2Field{... on ProjectV2SingleSelectField{id options{id name}}}}}",
-    { fieldId: statusField.id, options: targetOptions },
-  );
-  project = await getProject(runner, owner, number);
-  return project;
+    if (input.interactive) {
+      if (!input.prompt) {
+        throw new FactoryError({
+          code: "onboard_interactive_required",
+          message: "Interactive onboarding needs a prompt for mapping GitHub Status columns",
+        });
+      }
+      const unassigned = existing.filter((option) => !assignedIds.has(option.id));
+      const choices = [
+        ...unassigned.map((option) => ({
+          value: `id:${option.id}`,
+          label: `${option.name} (${option.id})`,
+        })),
+        { value: "new", label: `Create a new column (default name: ${defaultName})` },
+      ];
+      const choice = await input.prompt.select(
+        `Which GitHub Project Status column should be used for the factory stage "${stage}"?`,
+        choices,
+      );
+      if (choice === "new") {
+        const entered = await input.prompt.input(
+          `Name for the new ${stage} column (press Enter for the default)`,
+          defaultName,
+        );
+        scheduleNew(stage, entered.trim() || defaultName);
+        continue;
+      }
+      const selectedOption = existing.find((option) => option.id === choice || `id:${option.id}` === choice);
+      if (!selectedOption) {
+        throw new FactoryError({
+          code: "onboard_status_column_invalid",
+          message: `Unknown Status column selection for stage ${stage}: ${choice}`,
+          details: { stage, choice },
+        });
+      }
+      claimExisting(stage, selectedOption);
+      continue;
+    }
+
+    let matched: ExistingStatusOption | undefined;
+    for (const candidate of statusColumnNameCandidates(stage)) {
+      const option = existing.find((entry) => !assignedIds.has(entry.id) && entry.name === candidate);
+      if (option) {
+        matched = option;
+        break;
+      }
+    }
+    if (matched) {
+      claimExisting(stage, matched);
+      continue;
+    }
+    scheduleNew(stage, defaultName);
+  }
+
+  if (newOptions.length > 0) {
+    const targetOptions: StatusOptionInput[] = [
+      ...existing.map((option) => ({
+        id: option.id,
+        name: option.name,
+        color: option.color,
+        description: option.description,
+      })),
+      ...newOptions,
+    ];
+    await runGhGraphql(
+      runner,
+      "mutation($fieldId:ID!,$options:[ProjectV2SingleSelectFieldOptionInput!]!){updateProjectV2Field(input:{fieldId:$fieldId,singleSelectOptions:$options}){projectV2Field{... on ProjectV2SingleSelectField{id options{id name}}}}}",
+      { fieldId: field.fieldId, options: targetOptions },
+    );
+    project = await getProject(runner, owner, number);
+    field = statusOptions(project, number);
+    for (const [stage, choice] of selected) {
+      if (choice.id) continue;
+      const created = field.existing.find((option) => option.name === choice.name);
+      if (!created?.id) {
+        throw new FactoryError({
+          code: "onboard_status_column_create_failed",
+          message: `GitHub did not return the new "${choice.name}" Status column`,
+          details: { stage, name: choice.name },
+        });
+      }
+      if (assignedIds.has(created.id)) {
+        throw new FactoryError({
+          code: "onboard_status_columns_duplicate",
+          message: `GitHub returned the same Status option for multiple factory stages`,
+          details: { stage, optionId: created.id, optionName: created.name },
+        });
+      }
+      assignedIds.add(created.id);
+      selected.set(stage, { id: created.id, name: created.name });
+    }
+  }
+
+  const mapping = {} as StatusColumns;
+  for (const stage of PROJECT_STATUS_ORDER) {
+    const id = selected.get(stage)?.id;
+    if (!id) {
+      throw new FactoryError({
+        code: "onboard_status_column_missing",
+        message: `No GitHub Status column was mapped for the factory stage ${stage}`,
+        details: { stage },
+      });
+    }
+    mapping[stage] = id;
+  }
+  return mapping;
 }
 
 export async function resolveGitHubProject(
@@ -238,10 +398,7 @@ export async function resolveGitHubProject(
   select?: (promptText: string, choices: Array<{ value: string; label: string }>) => Promise<string>,
   confirmCreate?: (title: string) => Promise<boolean>,
 ): Promise<number> {
-  if (input.projectNumber !== undefined) {
-    await ensureProjectStatusOptions(runner, input.owner, input.projectNumber);
-    return input.projectNumber;
-  }
+  if (input.projectNumber !== undefined) return input.projectNumber;
 
   const openProjects = await listOpenProjects(runner, input.owner);
   if (!input.nonInteractive && select) {
@@ -250,17 +407,10 @@ export async function resolveGitHubProject(
       { value: "new", label: `Create new Project "${input.title}"` },
     ];
     const selected = await select("Select an open GitHub Project", choices);
-    if (selected !== "new") {
-      const number = Number(selected);
-      await ensureProjectStatusOptions(runner, input.owner, number);
-      return number;
-    }
+    if (selected !== "new") return Number(selected);
   } else {
     const exact = openProjects.find((project) => project.title === input.title);
-    if (exact) {
-      await ensureProjectStatusOptions(runner, input.owner, exact.number);
-      return exact.number;
-    }
+    if (exact) return exact.number;
   }
 
   if (confirmCreate && !(await confirmCreate(input.title))) {
@@ -277,7 +427,5 @@ export async function resolveGitHubProject(
       message: result.stderr.trim() || "gh project create failed",
     });
   }
-  const number = parseCreatedProjectNumber(result.stdout);
-  await ensureProjectStatusOptions(runner, input.owner, number);
-  return number;
+  return parseCreatedProjectNumber(result.stdout);
 }

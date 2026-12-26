@@ -25,8 +25,8 @@ their own.
 ## You must not
 
 - Create or modify GitHub issues, pull requests or project items.
-- Authorize a ticket to start. Publishing goes to the `Backlog` column only; a human moves
-  work to `Ready`.
+- Authorize a ticket to start. Publishing goes to the board column mapped to the `backlog`
+  stage only; a human moves work to the column mapped to `ready`.
 - Plan more than one behaviour per ticket to avoid a "misc" ticket.
 
 ## Output

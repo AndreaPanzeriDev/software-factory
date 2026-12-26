@@ -108,13 +108,15 @@ After container creation and logins, the wizard runs `factory onboard` inside th
 container. It detects origin, default production branch and verification command from
 the stack (and runs that verification on the current baseline — placeholders like
 `<comando-di-test>` are rejected), creates/pushes the `test` branch if missing, selects or
-creates an **open** GitHub Project under the repository owner and normalizes its
-`Status` single-select field to the five workflow columns in order — `Backlog`,
-`Ready`, `In Progress`, `Pull Request`, `Done` (renaming the default `Todo` option
-to `Ready` and preserving existing options/items). Re-running `factory onboard`
-applies the same idempotent update to an existing Project. It writes
-`.factory/local.json` (`0600`, credential references only) and `.factory/project.json`,
-then runs provider health checks.
+creates an **open** GitHub Project under the repository owner, then maps the factory's
+five stages (`backlog`, `ready`, `in_progress`, `review`, `done`) to the Project's actual
+`Status` columns. Existing columns are never renamed or reordered: onboarding asks which
+column corresponds to each stage and, when a stage is missing, asks to create it with a
+default name (`Backlog`, `Ready`, `In Progress`, `Review`, `Done`) that you can change.
+The chosen GitHub option IDs are saved in `.factory/project.json`
+(`project.github_project.status_columns`), together with `.factory/local.json` (`0600`,
+credential references only), then provider health checks run. Re-running `factory onboard`
+reuses the same IDs and only asks again for columns that are missing or unmapped.
 
 Use the wrapper from the project root just like `factory`:
 
@@ -266,8 +268,9 @@ Three different things can already exist before you run setup. Treat them separa
 
 ### Choosing the existing GitHub Project (no duplicate board)
 
-`factory onboard` does not have a dedicated "board-only migration" command; it normalizes
-the Project `Status` field as part of a full onboarding pass.
+`factory onboard` does not have a dedicated "board-only migration" command; it reads and
+maps the Project `Status` options as part of a full onboarding pass, without renaming or
+reordering existing columns.
 
 - With **`--github-project <number>`** (for example `--github-project 6`), `factory onboard`
   updates **exactly that open Project number** (closed Projects are refused) and never
@@ -280,88 +283,95 @@ the Project `Status` field as part of a full onboarding pass.
   Project only if its title exactly matches `--project-title` or
   `<project name> — Software Factory`; otherwise it creates a new one.
 - `factory setup --github-project <number>` only writes `.factory/project.json` and
-  registers it locally. **It does not read or update the GitHub Project's `Status` options.**
-  Using `setup` alone on an old board leaves `Todo` in place and the new status transitions
-  fail with `project_status_unknown` until the board has `Ready` and `Pull Request`.
+  registers it locally. **It does not inspect the GitHub Project's `Status` options.**
+  Without a saved mapping, status updates fall back to the default/legacy names
+  (`Backlog`, `Ready`, `In Progress`, `Review` or `Pull Request`, `Done`). Use
+  `factory onboard --github-project <number>` to map custom columns and save the IDs.
 
 ### What happens to existing cards and columns during `onboard`
 
-Onboarding normalizes the existing `Status` single-select options, preserving existing
-option IDs whenever possible:
+Onboarding adapts to the existing `Status` single-select options without renaming,
+reordering or deleting them:
 
-| Status before onboarding | After onboarding | What the worker does afterwards |
-| --- | --- | --- |
-| `Backlog` (or a new option added here) | `Backlog` | Ignored; stays in your refinement queue. |
-| `Todo` / `To Do` | Renamed to `Ready` **with the same option id** | **Cards that were in `Todo` move to `Ready` and become runnable by the worker.** Stop the worker before migrating and check this column afterwards. |
-| `Ready` | `Ready` | Runnable when a worker pass runs (open issues only). |
-| `In Progress` | `In Progress` | Not started again by the worker; an existing local run can only be continued with `factory work --run`. |
-| `Pull Request` | `Pull Request` | Not treated as a queue by the worker; updated by factory runs that are already in progress or when you continue them. |
-| `Done` | `Done` | Untouched. |
-| Custom option (for example `QA`, `Review`) | Preserved **after** `Done` | Items in it stay in that custom column and are ignored by the worker until moved to `Ready`. |
-| No status / status unset | No status | Ignored by the worker. |
+| Existing column | What onboarding does |
+| --- | --- |
+| Any existing `Status` option | Offered as a choice when mapping each factory stage; its ID, name, color, description and order stay unchanged. |
+| `Todo` / `To Do` | Suggested for the `ready` stage if no `Ready` column exists; never renamed automatically. |
+| `Pull Request` | Suggested for the `review` stage if no `Review` column exists; never renamed automatically. |
+| Custom option (for example `Ideas`, `Queue`, `Doing`, `In review`) | You can map it to any of the five stages; extra unmapped columns are preserved untouched. |
+| Missing stage column | Onboarding asks you to create one, proposing `Backlog`, `Ready`, `In Progress`, `Review` or `Done`; you can type a different name before creation. |
+| Duplicate `Status` option IDs in mapping | Refused per stage; one column cannot serve two factory stages. |
 
 If a Project has no `Status` single-select field, onboarding stops with
 `project_status_field_missing`: add a `Status` field on GitHub or choose another Project.
-Custom options are never deleted by onboarding, so a board with extra custom columns will
-show the five canonical columns first and those extras after them.
+The resulting `project.github_project.status_columns` mapping stores the GitHub option
+IDs, so renaming a mapped column later on GitHub keeps working. If an option is deleted
+or recreated, status updates fail with `project_status_column_missing` until you rerun
+`factory onboard` to remap it.
+
+In non-interactive `--yes` mode you can pass `--status-backlog <column>`,
+`--status-ready <column>`, `--status-in-progress <column>`, `--status-review <column>`
+and `--status-done <column>` (column name or option ID) to map custom columns; missing
+ones are created with those names. Without flags, onboarding matches the default names
+and the `Todo` / `Pull Request` legacy aliases, then creates the remaining defaults.
 
 ### Consequences for pre-existing work items and runs
 
-- **The board `Ready` column is now the worker's queue.** A card being `Backlog` (or any
-  non-`Ready` column) is not picked up merely because an old local DB record has
-  `ready_authorized_at` set. Conversely, moving a card into `Ready` authorizes it for the
-  worker even if it was never imported locally before.
-- **New imports from a card in `Ready` need an acceptance checklist** (`- [ ] ...`) in the
-  GitHub issue body. If the local work item already exists (for example from
-  `intake approve` or `plan publish`), the worker uses its stored criteria. If preflight or
-  import fails, the card stays in `Ready` with an idempotent explanatory comment.
-- **Active local runs are not duplicated.** If a card appears in `Ready` while its local
+- **The column mapped to `ready` is the worker's queue.** A card in any other mapped
+  stage (including the mapped `backlog` column) is not picked up merely because an old
+  local DB record has `ready_authorized_at` set. Conversely, moving a card into the
+  mapped `ready` column authorizes it for the worker even if it was never imported locally.
+- **New imports from a card in the mapped `ready` column need an acceptance checklist**
+  (`- [ ] ...`) in the GitHub issue body. If the local work item already exists (for
+  example from `intake approve` or `plan publish`), the worker uses its stored criteria. If
+  preflight or import fails, the card stays in `ready` with an idempotent explanatory comment.
+- **Active local runs are not duplicated.** If a card appears in `ready` while its local
   work item already has an active run, the worker skips starting a second run and syncs
   the status from the run state.
 - **`factory work --issue <n> --authorize` is still an explicit override:** even if the card
-  sits in `Backlog`, it authorizes and starts the run immediately and moves the card to
-  `In Progress`. "Backlog is never picked up" applies to the worker's automatic pickup.
+  sits in the mapped `backlog` column, it authorizes and starts the run immediately and
+  moves the card to the mapped `in_progress` column. "Backlog is never picked up" applies
+  to the worker's automatic pickup.
 - **Runs started before this workflow (or outside it)** are not automatically adopted just
-  because a card is in `In Progress` or `Pull Request`. Continue them with their local run
-  id (`factory work --run <run-id>`), or for an existing issue that has no local run use
-  `factory work --issue <n> --authorize`.
+  because a card is in a mapped `in_progress` or `review` column. Continue them with their
+  local run id (`factory work --run <run-id>`), or for an existing issue that has no local
+  run use `factory work --issue <n> --authorize`.
 
 ### Safe procedure for an already configured repository
 
-1. **Stop `factory worker --every ...`** before touching the board, so no card that lands in
-   `Ready` is picked up mid-migration. Commit or stash unrelated repository changes so
-   the work tree is clean.
-2. Move to `Backlog` any existing `Todo` cards you do not want the factory to run.
-3. Decide how to update `Status`:
-   - **Via onboarding (also refreshes local config):** review `.factory/project.json` first,
-     because `onboard` rewrites it and can reset settings you do not pass as flags (such as
-     custom documentation paths, test integration mode, production branch, verification
-     commands or preview settings). Then run, from the project root:
+1. **Stop `factory worker --every ...`** before touching the board, so no card in the
+   column you map to `ready` is picked up mid-migration. Commit or stash unrelated
+   repository changes so the work tree is clean.
+2. **Check the existing columns** on GitHub and decide which one represents each factory
+   stage (`backlog`, `ready`, `in_progress`, `review`, `done`). Existing columns may keep
+   any name; cards in the column you assign to `ready` become runnable when the worker
+   starts.
+3. **Run onboarding to record the mapping (preserving existing options):**
 
-     ```sh
-     # Container installation (Option A)
-     ./software-factory/bin/factory onboard --github-project <number> --no-commit --skip-verify-run
+   ```sh
+   # Container installation (Option A)
+   ./software-factory/bin/factory onboard --github-project <number> --no-commit --skip-verify-run
 
-     # Native installation (Option B)
-     factory onboard --github-project <number> --no-commit --skip-verify-run
-     ```
+   # Native installation (Option B)
+   factory onboard --github-project <number> --no-commit --skip-verify-run
+   ```
 
-     These flags skip committing/pushing the config files and skip running baseline
-     verification, **but onboarding still switches to and pulls the production branch,
-     may create/push a missing `test` branch, runs provider health checks, and rewrites
-     `.factory/project.json`, `.factory/local.json` and `.gitignore` locally**. Review
-     the diff afterwards, and drop `--no-commit` (after checking) only if you want it to
-     commit and push `.factory/project.json` and `.gitignore` on the production branch.
-     Pass `--yes` for non-interactive mode (it auto-approves defaults such as creating a
-     missing `test` branch; dirty work trees can still fail). Also pass
-     `--github-project` explicitly (title matching is only the fallback) and repeat any
-     configuration flags you do not want reset to defaults. `--dry-run` does **not**
-     update the GitHub Project options.
-   - **Manual board-only update (touches no local files):** on GitHub rename `Todo` to `Ready`,
-     add `Pull Request` and reorder the `Status` options to `Backlog`, `Ready`, `In Progress`,
-     `Pull Request`, `Done` using those exact names. If `.factory/project.json` already points
-     to this Project number, nothing else needs to be rewritten locally.
-4. Check on GitHub that the five canonical names exist and inspect what is in `Ready`.
+   Onboarding asks which existing column maps to each stage and, for missing stages,
+   asks to create a column proposing `Backlog`, `Ready`, `In Progress`, `Review`,
+   `Done` (editable). The chosen GitHub option IDs are saved in
+   `.factory/project.json` under `project.github_project.status_columns`; existing
+   options are never renamed, reordered or deleted. For non-interactive automation pass
+   `--status-backlog <column>`, `--status-ready <column>`, `--status-in-progress <column>`,
+   `--status-review <column>` and `--status-done <column>` together with `--yes`; missing
+   names are created. `--dry-run` does not read/update board columns or write files.
+
+   These flags skip committing/pushing the config files and skip running baseline
+   verification, **but onboarding still switches to and pulls the production branch,
+   may create/push a missing `test` branch, runs provider health checks, and rewrites
+   `.factory/project.json`, `.factory/local.json` and `.gitignore` locally**. Review
+   the diff afterwards; commit/push the updated `status_columns` mapping when ready.
+4. Verify `.factory/project.json` contains all five `status_columns` option IDs and inspect
+   which cards are in the column mapped to `ready`.
 5. Start the worker loop again: `./software-factory/bin/factory worker --every 60` for Option A
    or `factory worker --every 60` for Option B.
 
@@ -397,8 +407,9 @@ gh auth status
 For guided setup on an interactive terminal (or `--yes` with flags), `factory onboard`
 goes further than `setup`: it checks `gh` auth and the `project` scope, verifies repository
 write permission and remote branches, creates/pushes the test branch if needed, selects
-or creates an open GitHub Project with the `Backlog`, `Ready`, `In Progress`,
-`Pull Request` and `Done` Status columns, writes
+or creates an open GitHub Project and maps the `Status` columns for the five factory
+stages (defaults `Backlog`, `Ready`, `In Progress`, `Review`, `Done`; existing column
+names are preserved and stored as option IDs), writes
 `.factory/local.json` and `.factory/project.json` with capability-aware provider profiles,
 gitignores local state, runs baseline verification and commits/pushes the shared config.
 
@@ -709,10 +720,14 @@ runs and does not uninstall the factory.
   capability honestly in the profile options.
 - `config_secret_field` / `config_secret_detected`: remove literal secrets or
   secret-named fields from configuration files and use credential references.
-- `project_status_unknown`: a canonical status (`Backlog`, `Ready`, `In Progress`,
-  `Pull Request`, `Done`) is missing or misnamed in the board's `Status` field. Re-run
-  `factory onboard --github-project <number>` or fix the names manually on GitHub; see
-  [Existing project, existing board or existing local config](#existing-project-board-or-repository-configuration).
+- `project_status_column_missing`: the GitHub Project has no usable `Status` column for a
+  factory stage, or a saved option ID was deleted/recreated. Re-run
+  `factory onboard --github-project <number>` to remap columns; existing options are kept.
+- `config_duplicate_status_column`: two stages map to the same GitHub Status option ID;
+  edit `project.github_project.status_columns` in `.factory/project.json`.
+- `onboard_status_column_name_conflict` / `onboard_status_columns_duplicate`: a new column
+  used an existing name, or the same existing column was chosen for two stages; rerun
+  onboarding and pick distinct options/names.
 - `onboard_project_closed` / `project_status_field_missing`: reopen/choose an **open**
   Project that has a `Status` single-select field.
 - `gh_not_installed` / `gh_command_failed`: install `gh`, run `gh auth status`, check

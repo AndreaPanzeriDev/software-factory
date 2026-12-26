@@ -6,7 +6,7 @@ import type { GitHubReader, GitHubWriter } from "../adapters/github/types.js";
 import type { PlanResult, Ticket } from "../contracts/generated/plan-result.js";
 import type { TaskEnvelope } from "../contracts/generated/task-envelope.js";
 import type { PlanRecord, WorkRepository } from "../persistence/work.js";
-import { PROJECT_STATUS } from "../projects/project-status.js";
+import { PROJECT_STATUS, type ProjectStatus } from "../projects/project-status.js";
 import { runRemoteOperation } from "../remote/operations.js";
 import { SkillRegistry } from "../skills/registry.js";
 
@@ -126,7 +126,7 @@ export class PlanService {
     planId: string;
     github: GitHubReader & GitHubWriter;
     labels?: string[];
-    backlogStatus?: string;
+    backlogStatus?: ProjectStatus;
   }): Promise<PublishedTicket[]> {
     const plan = this.repository.getPlan(input.planId);
     if (plan.status !== "approved") throw new FactoryError({ code: "plan_not_approved", message: `Plan is ${plan.status}` });

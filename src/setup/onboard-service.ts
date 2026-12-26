@@ -5,7 +5,7 @@ import type { LocalConfig, Profile } from "../contracts/generated/local-config.j
 import { loadProjectConfiguration } from "../config/load.js";
 import { ProviderRouter, routingConfigFromProject } from "../agents/router.js";
 import { defaultCommandRunner, defaultInteractiveRunner, type CommandRunner, type InteractiveRunner } from "./command-runner.js";
-import { ghAuthScopes, ensureRepositoryAccess, resolveGitHubProject } from "./github-onboard.js";
+import { ghAuthScopes, ensureRepositoryAccess, ensureStatusColumns, resolveGitHubProject, type StatusColumnPrompter } from "./github-onboard.js";
 import {
   DEFAULT_ONBOARD_GITIGNORE,
   detectPreviewConfiguration,
@@ -21,6 +21,7 @@ import { createTerminalPrompter, type OnboardPrompter } from "./prompter.js";
 import { readLocalConfigOptional, writeLocalConfig } from "./local-config-store.js";
 import { writeProjectConfiguration } from "./setup-service.js";
 import type { SetupAnswers } from "./setup-service.js";
+import type { ProjectStatus, StatusColumns } from "../projects/project-status.js";
 
 export interface OnboardOptions {
   projectRoot: string;
@@ -50,6 +51,8 @@ export interface OnboardOptions {
   previewCommand?: string[];
   commit?: boolean;
   skipProviderCheck?: boolean;
+  /** Explicit mapping of factory stages to existing/new Project Status column IDs or names. */
+  statusColumns?: Partial<Record<ProjectStatus, string>>;
 }
 
 export interface OnboardDependencies {
@@ -66,6 +69,7 @@ export interface OnboardResult {
   id: string;
   branches: { production: string; test: string; testCreated: boolean };
   githubProject: { owner: string; number: number; title: string };
+  statusColumns?: StatusColumns;
   verification: string[];
   preview: { adapter: string; url: string };
   providers: { defaultProfile: string; roles: Record<string, { profile: string }> };
@@ -408,6 +412,36 @@ export async function runOnboard(
       warnings.push(`Dry run: GitHub Project creation/update skipped (Project #${projectNumber} shown is a placeholder when not supplied)`);
     }
 
+    let statusColumns: StatusColumns | undefined;
+    if (!dryRun) {
+      let existingMapping: StatusColumns | undefined;
+      try {
+        const existing = JSON.parse(await readFile(resolve(root, ".factory/project.json"), "utf8")) as {
+          project?: { github_project?: { owner?: string; number?: number; status_columns?: StatusColumns } };
+        };
+        const previous = existing.project?.github_project;
+        if (previous?.status_columns && previous.owner === owner && previous.number === projectNumber) {
+          existingMapping = previous.status_columns;
+        }
+      } catch {
+        // First onboarding (no file yet) or unreadable previous config: no saved mapping.
+      }
+      const statusPrompt: StatusColumnPrompter | undefined = nonInteractive
+        ? undefined
+        : {
+            select: (promptText, choices) => prompter.select(promptText, choices),
+            input: (question, defaultValue) => prompter.input(question, defaultValue),
+          };
+      statusColumns = await ensureStatusColumns(runner, owner, projectNumber, {
+        ...(options.statusColumns ? { overrides: options.statusColumns } : {}),
+        ...(existingMapping ? { existingMapping } : {}),
+        interactive: !nonInteractive,
+        ...(statusPrompt ? { prompt: statusPrompt } : {}),
+      });
+    } else {
+      warnings.push("Dry run: GitHub Project Status column mapping skipped");
+    }
+
     // Undo factory-only .gitignore dirt from a previous setup run before switching/pulling.
     if (!dryRun) await restoreFactoryOnlyGitignoreChanges(runner, root);
 
@@ -486,6 +520,7 @@ export async function runOnboard(
         repositoryRemote,
         githubProject: projectNumber,
         githubProjectOwner: owner,
+        ...(statusColumns ? { statusColumns } : {}),
         production: productionBranch,
         test: testBranch,
         preview: previewAnswers,
@@ -545,6 +580,7 @@ export async function runOnboard(
       id,
       branches: { production: productionBranch, test: testBranch, testCreated },
       githubProject: { owner, number: projectNumber, title: projectTitle },
+      ...(statusColumns ? { statusColumns } : {}),
       verification: verificationCommands,
       preview: projectConfig
         ? { adapter: projectConfig.preview.adapter, url: projectConfig.preview.url }

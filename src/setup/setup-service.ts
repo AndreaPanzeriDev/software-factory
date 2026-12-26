@@ -4,6 +4,7 @@ import { DEFAULT_PROJECT_CONFIG } from "../config/defaults.js";
 import { resolveProjectConfiguration, type ResolvedProjectConfig } from "../config/load.js";
 import { createEnvironment } from "../environments/registry.js";
 import { FactoryError } from "../errors/factory-error.js";
+import type { StatusColumns } from "../projects/project-status.js";
 
 export interface SetupAnswers {
   id: string;
@@ -11,6 +12,7 @@ export interface SetupAnswers {
   repository: string;
   githubProject: number;
   githubProjectOwner?: string;
+  statusColumns?: StatusColumns;
   production?: string;
   test?: string;
   testPullRequest?: boolean;
@@ -81,13 +83,32 @@ export async function writeProjectConfiguration(projectRoot: string, answers: Se
   const preview = answers.preview ?? { adapter: "manual" as const };
   const documentation = answers.documentation ?? {};
   const verification = answers.verification ?? [];
+  const projectOwner = answers.githubProjectOwner ?? owner;
+  let preservedStatusColumns = answers.statusColumns;
+  if (!preservedStatusColumns) {
+    try {
+      const existing = JSON.parse(await readFile(resolve(projectRoot, ".factory/project.json"), "utf8")) as {
+        project?: { github_project?: { owner?: string; number?: number; status_columns?: StatusColumns } };
+      };
+      const previous = existing.project?.github_project;
+      if (previous?.status_columns && previous.owner === projectOwner && previous.number === answers.githubProject) {
+        preservedStatusColumns = previous.status_columns;
+      }
+    } catch {
+      // A missing or unreadable previous file is backed up later; it contributes no mapping.
+    }
+  }
   const projectValue = {
     schema_version: 1,
     project: {
       id: answers.id,
       name: answers.name,
       repository: { owner, name, remote: answers.repositoryRemote ?? `https://github.com/${owner}/${name}` },
-      github_project: { owner: answers.githubProjectOwner ?? owner, number: answers.githubProject },
+      github_project: {
+        owner: projectOwner,
+        number: answers.githubProject,
+        ...(preservedStatusColumns ? { status_columns: preservedStatusColumns } : {}),
+      },
     },
     branches: {
       production: answers.production ?? DEFAULT_PROJECT_CONFIG.branches.production,

@@ -2,6 +2,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { FactoryError } from "../../errors/factory-error.js";
 import type { HealthResult } from "../../agents/provider.js";
+import type { ProjectStatus, StatusColumns } from "../../projects/project-status.js";
+import { statusColumnNameCandidates } from "../../projects/project-status.js";
 import type {
   Check,
   Comment,
@@ -35,10 +37,24 @@ interface ProjectItemsData {
     projectV2: {
       items: {
         pageInfo: { hasNextPage: boolean; endCursor: string | null };
-        nodes: Array<{ content: { number?: number } | null; fieldValueByName: { name?: string } | null }>;
+        nodes: Array<{
+          content: { number?: number } | null;
+          fieldValueByName: { name?: string; optionId?: string } | null;
+        }>;
       };
     };
   } | null;
+}
+
+interface ProjectOption {
+  id: string;
+  name: string;
+}
+
+interface ProjectStatusInfo {
+  projectId: string;
+  fieldId: string;
+  options: ProjectOption[];
 }
 
 export const defaultGhExecutor: GhExecutor = {
@@ -70,6 +86,8 @@ export interface GhGitHubProviderOptions {
   reconcileAttempts?: number;
   /** Delay between those scans, in milliseconds. */
   reconcileDelayMs?: number;
+  /** Configured `project.github_project.status_columns` mapping (factory stage → GitHub Status option ID). */
+  statusColumns?: Partial<StatusColumns>;
 }
 
 function marker(key: string, type: string): string {
@@ -84,7 +102,7 @@ function delay(milliseconds: number): Promise<void> {
 /** GitHub adapter backed by the authenticated `gh` CLI. Only test-branch pull requests can be merged. */
 export class GhGitHubProvider implements GitHubReader, GitHubWriter {
   private readonly executor: GhExecutor;
-  private projectCache: { projectId: string; fieldId: string; options: Map<string, string> } | null = null;
+  private projectCache: ProjectStatusInfo | null = null;
 
   constructor(private readonly options: GhGitHubProviderOptions) {
     this.executor = options.executor ?? defaultGhExecutor;
@@ -180,8 +198,8 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
 
   private async projectItemsPage(projectNumber: number, after: string | null): Promise<{ items: ProjectItem[]; nextCursor: string | null }> {
     const query = after
-      ? "query($owner:String!,$number:Int!,$after:String!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}} ... on Organization { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}} }}"
-      : "query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}} ... on Organization { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}} }}";
+      ? "query($owner:String!,$number:Int!,$after:String!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}"
+      : "query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}";
     const variables: Record<string, unknown> = after
       ? { owner: this.options.owner, number: projectNumber, after }
       : { owner: this.options.owner, number: projectNumber };
@@ -191,7 +209,11 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
     const items: ProjectItem[] = [];
     for (const node of connection.nodes) {
       if (node.content?.number === undefined) continue;
-      items.push({ issueNumber: node.content.number, status: node.fieldValueByName?.name ?? "" });
+      items.push({
+        issueNumber: node.content.number,
+        status: node.fieldValueByName?.name ?? "",
+        ...(node.fieldValueByName?.optionId ? { statusOptionId: node.fieldValueByName.optionId } : {}),
+      });
     }
     return { items, nextCursor: connection.pageInfo.hasNextPage ? connection.pageInfo.endCursor : null };
   }
@@ -261,25 +283,26 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
     return this.getPullRequest(number);
   }
 
-  async setProjectStatus(input: { issueNumber: number; status: string }, _operation: OperationContext): Promise<void> {
+  async setProjectStatus(input: { issueNumber: number; status: ProjectStatus }, _operation: OperationContext): Promise<void> {
     const project = await this.project();
-    const optionId = project.options.get(input.status);
-    if (!optionId) {
-      throw new FactoryError({ code: "project_status_unknown", message: `Status option not found: ${input.status}`, details: { available: [...project.options.keys()] } });
-    }
+    const optionId = this.resolveStatusOptionId(project, input.status);
     const { node_id: contentId } = await this.json<{ node_id: string }>(["api", `repos/${this.options.repository}/issues/${input.issueNumber}`]);
     const existing = await this.graphql<{
       node: {
         projectItems?: {
-          nodes?: Array<{ id: string; project: { id: string }; fieldValueByName?: { name?: string } | null }>;
+          nodes?: Array<{
+            id: string;
+            project: { id: string };
+            fieldValueByName?: { name?: string; optionId?: string } | null;
+          }>;
         };
       } | null;
     }>(
-      "query($content:ID!){node(id:$content){... on Issue{projectItems(first:100){nodes{id project{id} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name}}}}}}}",
+      "query($content:ID!){node(id:$content){... on Issue{projectItems(first:100){nodes{id project{id} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}}}}",
       { content: contentId },
     );
     const current = existing.node?.projectItems?.nodes?.find((item) => item.project.id === project.projectId);
-    if (current?.fieldValueByName?.name === input.status) return;
+    if (current?.fieldValueByName?.optionId === optionId) return;
     const itemId = current?.id ?? (await this.graphql<{ addProjectV2ItemById: { item: { id: string } } }>(
       "mutation($project:ID!,$content:ID!){addProjectV2ItemById(input:{projectId:$project,contentId:$content}){item{id}}}",
       { project: project.projectId, content: contentId },
@@ -361,7 +384,7 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
     };
   }
 
-  private async project(): Promise<{ projectId: string; fieldId: string; options: Map<string, string> }> {
+  private async project(): Promise<ProjectStatusInfo> {
     if (!this.projectCache) {
       const data = await this.graphql<{
         repositoryOwner: { projectV2: { id: string; fields: { nodes: Array<{ id: string; name: string; options?: Array<{ id: string; name: string }> }> } } } | null;
@@ -377,10 +400,35 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
       this.projectCache = {
         projectId: project.id,
         fieldId: field.id,
-        options: new Map(field.options.map((option) => [option.name, option.id])),
+        options: field.options.map((option) => ({ id: option.id, name: option.name })),
       };
     }
     return this.projectCache;
+  }
+
+  /** Resolves a logical factory stage to the GitHub Status option ID. */
+  private resolveStatusOptionId(project: ProjectStatusInfo, status: ProjectStatus): string {
+    const configured = this.options.statusColumns?.[status];
+    if (configured) {
+      const mapped = project.options.find((option) => option.id === configured);
+      if (!mapped) {
+        throw new FactoryError({
+          code: "project_status_column_missing",
+          message: `The configured column for the ${status} stage (option ${configured}) is not present in the Project Status field. Re-run factory onboard to update the mapping.`,
+          details: { stage: status, optionId: configured, available: project.options },
+        });
+      }
+      return mapped.id;
+    }
+    for (const name of statusColumnNameCandidates(status)) {
+      const match = project.options.find((option) => option.name === name);
+      if (match) return match.id;
+    }
+    throw new FactoryError({
+      code: "project_status_column_missing",
+      message: `No Status column matches the ${status} stage. Re-run factory onboard to map the board columns.`,
+      details: { stage: status, expected: statusColumnNameCandidates(status), available: project.options },
+    });
   }
 
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {

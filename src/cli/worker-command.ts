@@ -2,7 +2,7 @@ import type { GitHubReader, GitHubWriter } from "../adapters/github/types.js";
 import { GhGitHubProvider } from "../adapters/github/gh-provider.js";
 import { hashConfiguration } from "../config/hash.js";
 import { FactoryError } from "../errors/factory-error.js";
-import { ProjectService, PROJECT_STATUS, syncRunProjectStatus } from "../projects/index.js";
+import { ProjectService, PROJECT_STATUS, resolveProjectItemStatus, syncRunProjectStatus } from "../projects/index.js";
 import { QuestionService } from "../questions/index.js";
 import { runRemoteOperation } from "../remote/operations.js";
 import { executeWork, type WorkDependencies, type WorkResult } from "./work-command.js";
@@ -100,6 +100,7 @@ export async function executeWorkerPass(context: CliContext, dependencies: Worke
     owner: config.project.github_project.owner,
     projectNumber: config.project.github_project.number,
     testBranch: config.branches.test,
+    ...(config.project.github_project.status_columns ? { statusColumns: config.project.github_project.status_columns } : {}),
   });
   const workDependencies: WorkDependencies = { ...dependencies, github };
 
@@ -181,7 +182,8 @@ export async function executeWorkerPass(context: CliContext, dependencies: Worke
   }
 
   const boardItems = await github.getProjectItems(config.project.github_project.number);
-  const readyItems = boardItems.filter((item) => item.status === PROJECT_STATUS.ready);
+  const statusColumns = config.project.github_project.status_columns;
+  const readyItems = boardItems.filter((item) => resolveProjectItemStatus(item, statusColumns) === PROJECT_STATUS.ready);
   let started = 0;
   for (const boardItem of readyItems) {
     if (started >= maxRuns) break;

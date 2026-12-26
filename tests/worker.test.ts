@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -140,6 +140,7 @@ async function prepared(github: StubGitHubProvider = new StubGitHubProvider()) {
   });
   return {
     workspace,
+    repositoryPath,
     context,
     github,
     dependencies: { providerFactory: () => provider, github, environment },
@@ -157,7 +158,7 @@ async function seedReadyIssue(fixture: Awaited<ReturnType<typeof prepared>>, ind
     body: `The project must contain a file named answer.txt with the text 42.\n\n## Acceptance criteria\n\n- [ ] ${CRITERION}`,
     labels: [],
   }, { run_id: "seed", idempotency_key: `seed:${index}`, request_hash: "a".repeat(64) });
-  await fixture.github.setProjectStatus({ issueNumber: issue.number, status: "Ready" }, {
+  await fixture.github.setProjectStatus({ issueNumber: issue.number, status: "ready" }, {
     run_id: "seed",
     idempotency_key: `seed:ready:${index}`,
     request_hash: "a".repeat(64),
@@ -216,7 +217,7 @@ describe("factory worker", () => {
         title: "Missing criteria",
         body: "No acceptance checklist yet",
       }, { run_id: "seed", idempotency_key: "seed:invalid", request_hash: "a".repeat(64) });
-      await fixture.github.setProjectStatus({ issueNumber: invalid.number, status: "Ready" }, {
+      await fixture.github.setProjectStatus({ issueNumber: invalid.number, status: "ready" }, {
         run_id: "seed",
         idempotency_key: "seed:invalid:ready",
         request_hash: "a".repeat(64),
@@ -251,7 +252,40 @@ describe("factory worker", () => {
     }
   });
 
-  it("moves the card to Pull Request when the production PR opens and to Done after a human merge", async () => {
+  it("uses custom mapped Status columns for the Ready queue and transitions", async () => {
+    const github = new StubGitHubProvider("example-org/portal", {
+      backlog: { name: "Ideas", optionId: "opt-backlog" },
+      ready: { name: "Queue", optionId: "opt-ready" },
+      in_progress: { name: "Doing", optionId: "opt-progress" },
+      review: { name: "In review", optionId: "opt-review" },
+      done: { name: "Shipped", optionId: "opt-done" },
+    });
+    let fixture!: Awaited<ReturnType<typeof prepared>>;
+    fixture = await prepared(github);
+    try {
+      const configPath = resolve(fixture.repositoryPath, ".factory/project.json");
+      const config = JSON.parse(await readFile(configPath, "utf8")) as { project: { github_project: { status_columns?: Record<string, string> } } };
+      config.project.github_project.status_columns = {
+        backlog: "opt-backlog",
+        ready: "opt-ready",
+        in_progress: "opt-progress",
+        review: "opt-review",
+        done: "opt-done",
+      };
+      await writeFile(configPath, JSON.stringify(config, null, 2), "utf8");
+
+      const issueNumber = await seedReadyIssue(fixture, 1);
+      const pass = await executeWorkerPass(fixture.context, fixture.dependencies);
+      expect(pass.processed).toHaveLength(1);
+      expect(pass.processed[0]).toMatchObject({ issueNumber, result: { state: "local_approval" } });
+      const item = (await fixture.github.getProjectItems(1))[0];
+      expect(item).toMatchObject({ status: "Doing", statusOptionId: "opt-progress" });
+    } finally {
+      await fixture.release();
+    }
+  });
+
+  it("moves the card to Review when the production PR opens and to Done after a human merge", async () => {
     let runId = "";
     let fixture!: Awaited<ReturnType<typeof prepared>>;
     const github = new RemoteMergingGitHub(async () => squashMergeFeatureIntoTest(fixture.workspace.root, `factory/${runId}`));
@@ -266,7 +300,7 @@ describe("factory worker", () => {
       await approveLocal(fixture.context, runId, "user-1");
       const opened = await executeWork(fixture.context, { runId }, fixture.dependencies);
       expect(opened).toMatchObject({ state: "awaiting_master_merge", stop: "human_gate" });
-      expect(await boardStatus(fixture, issueNumber)).toBe("Pull Request");
+      expect(await boardStatus(fixture, issueNumber)).toBe("Review");
 
       const run = fixture.context.repository.getRun(runId);
       expect(run.masterPrNumber).toEqual(expect.any(Number));

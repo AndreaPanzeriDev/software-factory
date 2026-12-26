@@ -225,6 +225,7 @@ export async function executeWork(
     owner: config.project.github_project.owner,
     projectNumber: config.project.github_project.number,
     testBranch: config.branches.test,
+    ...(config.project.github_project.status_columns ? { statusColumns: config.project.github_project.status_columns } : {}),
   });
 
   let item: WorkItemRecord;

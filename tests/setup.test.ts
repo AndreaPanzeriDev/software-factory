@@ -53,6 +53,18 @@ describe("writeProjectConfiguration", () => {
     }
   });
 
+  it("preserves existing Status column mappings when rewriting the configuration", async () => {
+    const workspace = await createTestWorkspace();
+    try {
+      const mapping = { backlog: "i1", ready: "r1", in_progress: "p1", review: "v1", done: "d1" };
+      await writeProjectConfiguration(workspace.root, { ...answers, statusColumns: mapping });
+      const preserved = await writeProjectConfiguration(workspace.root, { ...answers, name: "Renamed" });
+      expect(preserved.config.project.github_project.status_columns).toEqual(mapping);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
   it("backs up an existing configuration before replacing it", async () => {
     const workspace = await createTestWorkspace();
     try {

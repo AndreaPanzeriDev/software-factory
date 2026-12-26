@@ -7,7 +7,7 @@ import { GitRepository } from "../git/git-repository.js";
 import { IntakeService } from "../intake/index.js";
 import { WorkRepository, type WorkItemRecord } from "../persistence/work.js";
 import { PlanService } from "../planning/index.js";
-import { ProjectService, PROJECT_STATUS, applyProjectStatus, readyStatusKey } from "../projects/index.js";
+import { ProjectService, PROJECT_STATUS, PROJECT_STATUS_ORDER, applyProjectStatus, parseProjectStatus, readyStatusKey } from "../projects/index.js";
 import { ResearchService } from "../research/index.js";
 import type { CliContext, CliRuntime } from "./runtime.js";
 import { loadConfig, projectRoot } from "./runtime.js";
@@ -53,6 +53,7 @@ async function prepare(context: CliContext, runtime: CliRuntime, dependencies: P
     owner: config.project.github_project.owner,
     projectNumber: config.project.github_project.number,
     testBranch: config.branches.test,
+    ...(config.project.github_project.status_columns ? { statusColumns: config.project.github_project.status_columns } : {}),
   });
   return { config, configHash: loaded.configHash, baseSha, workspacePath, router, github };
 }
@@ -95,12 +96,26 @@ export async function executeIntakeApprove(
   const prepared = await prepare(context, context.runtime, dependencies);
   const work = new WorkRepository(context.database);
   const runner = new ProjectAgentRunner(context.database, prepared.config.project.id);
+  const backlogStatus = parseRequestedStatus(input.backlogStatus);
   return new IntakeService(work, runner).approveDraft({
     workItemId: input.workItemId,
     github: prepared.github,
     ...(input.labels ? { labels: input.labels } : {}),
-    ...(input.backlogStatus ? { backlogStatus: input.backlogStatus } : {}),
+    ...(backlogStatus ? { backlogStatus } : {}),
   });
+}
+
+function parseRequestedStatus(value: string | undefined) {
+  if (value === undefined) return undefined;
+  const parsed = parseProjectStatus(value);
+  if (!parsed) {
+    throw new FactoryError({
+      code: "invalid_project_status",
+      message: `Unknown project stage: ${value}`,
+      details: { allowed: PROJECT_STATUS_ORDER },
+    });
+  }
+  return parsed;
 }
 
 export async function executePlanDraft(
@@ -138,11 +153,12 @@ export async function executePlanPublish(
   const prepared = await prepare(context, context.runtime, dependencies);
   const work = new WorkRepository(context.database);
   const service = new PlanService(work, new ProjectAgentRunner(context.database, prepared.config.project.id));
+  const backlogStatus = parseRequestedStatus(input.backlogStatus);
   return service.publish({
     planId: input.planId,
     github: prepared.github,
     ...(input.labels ? { labels: input.labels } : {}),
-    ...(input.backlogStatus ? { backlogStatus: input.backlogStatus } : {}),
+    ...(backlogStatus ? { backlogStatus } : {}),
   });
 }
 

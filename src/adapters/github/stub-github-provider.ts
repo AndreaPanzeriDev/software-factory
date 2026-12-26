@@ -1,4 +1,5 @@
 import { FactoryError } from "../../errors/factory-error.js";
+import { PROJECT_STATUS, PROJECT_STATUS_DEFAULT_NAMES, type ProjectStatus } from "../../projects/project-status.js";
 import type { OperationContext, Check, Comment, GitHubReader, GitHubWriter, Issue, IssueInput, MergeResult, ProjectItem, PullRequest, PullRequestInput, RemoteOperationState } from "./types.js";
 
 interface Failure {
@@ -6,6 +7,8 @@ interface Failure {
   outcome: "known" | "unknown";
   apply: boolean;
 }
+
+export type StubStatusColumns = Partial<Record<ProjectStatus, { name: string; optionId?: string }>>;
 
 export class StubGitHubProvider implements GitHubReader, GitHubWriter {
   readonly calls: Array<{ method: string; outcome: string }> = [];
@@ -20,7 +23,10 @@ export class StubGitHubProvider implements GitHubReader, GitHubWriter {
   private nextPullRequest = 1;
   private nextMerge = 1;
 
-  constructor(private readonly repository = "example-org/portal") {}
+  constructor(
+    private readonly repository = "example-org/portal",
+    private readonly statusColumns: StubStatusColumns = {},
+  ) {}
 
   failNextMutation(method: string, outcome: "known" | "unknown", apply = outcome === "unknown"): void {
     this.failures.push({ method, outcome, apply });
@@ -67,7 +73,7 @@ export class StubGitHubProvider implements GitHubReader, GitHubWriter {
         url: `https://github.com/${this.repository}/issues/${number}`,
       };
       this.issues.set(number, issue);
-      this.projectItems.set(number, { issueNumber: number, status: "Backlog" });
+      this.projectItems.set(number, this.itemStatus(number, PROJECT_STATUS.backlog));
       return issue;
     });
   }
@@ -128,14 +134,24 @@ export class StubGitHubProvider implements GitHubReader, GitHubWriter {
     });
   }
 
-  async setProjectStatus(input: { issueNumber: number; status: string }, operation: OperationContext): Promise<void> {
+  async setProjectStatus(input: { issueNumber: number; status: ProjectStatus }, operation: OperationContext): Promise<void> {
     await this.mutate("setProjectStatus", operation, () => {
       if (!this.projectItems.has(input.issueNumber)) {
         throw new FactoryError({ code: "project_item_not_found", message: `Project item not found: ${input.issueNumber}` });
       }
-      this.projectItems.set(input.issueNumber, { issueNumber: input.issueNumber, status: input.status });
+      this.projectItems.set(input.issueNumber, this.itemStatus(input.issueNumber, input.status));
       return undefined;
     });
+  }
+
+  private itemStatus(issueNumber: number, status: ProjectStatus): ProjectItem {
+    const column = this.statusColumns[status];
+    const name = column?.name ?? PROJECT_STATUS_DEFAULT_NAMES[status];
+    return {
+      issueNumber,
+      status: name,
+      ...(column?.optionId ? { statusOptionId: column.optionId } : {}),
+    };
   }
 
   async mergeTestPullRequest(number: number, operation: OperationContext): Promise<MergeResult> {

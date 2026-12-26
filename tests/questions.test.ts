@@ -118,7 +118,7 @@ describe("question batches and contracts", () => {
         { question: "Skip empty rows?" },
       ], "Need format decisions");
       harness.workflow.waitForInput("run-1", "analysis questions");
-      expect(projectStatusForRun(harness.workflow.getRun("run-1"))).toBe("In Progress");
+      expect(projectStatusForRun(harness.workflow.getRun("run-1"))).toBe("in_progress");
       expect(service.repository.listOpenInbox("project-1")).toHaveLength(1);
 
       expect(() => service.submitAnswers({ requestId: batch.id, answers: [{ questionId: "q1", answer: "Comma" }] }))
@@ -207,7 +207,7 @@ describe("analysis and build clarification flow", () => {
       expect(started).toMatchObject({ state: "waiting_input", stop: "input_required" });
       const run = fixture.context.repository.getRun(started.runId);
       expect(run).toMatchObject({ resumeState: "building", analysisCompleted: false });
-      expect(projectStatusForRun(run)).toBe("In Progress");
+      expect(projectStatusForRun(run)).toBe("in_progress");
       expect((await fixture.github.getProjectItems(1)).find((item) => item.issueNumber === issueNumber)?.status).toBe("In Progress");
       // Local-only by default: no question comments are posted to GitHub.
       expect(await fixture.github.getIssueComments(issueNumber)).toHaveLength(0);

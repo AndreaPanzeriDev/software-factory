@@ -101,6 +101,10 @@ function validateBusinessRules(
   if (!config.branches.feature_prefix.trim()) {
     fail("config_invalid_branch_prefix", "Feature branch prefix cannot be blank");
   }
+  const statusColumns = config.project.github_project.status_columns;
+  if (statusColumns && new Set(Object.values(statusColumns)).size !== Object.keys(statusColumns).length) {
+    fail("config_duplicate_status_column", "Each factory stage must map to a distinct GitHub Status option ID");
+  }
   assertRemoteMatchesProject(config);
 
   const commandIds = new Set<string>();
