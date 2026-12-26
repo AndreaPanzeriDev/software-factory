@@ -169,6 +169,7 @@ export class DocumentationPipeline {
           "Do not read source code, the diff or any build report.",
           "Capture a screenshot for each documented step; use the test account only.",
           "Never include personal data, credentials or secrets in documents or images.",
+          "Stop every server, browser or background process you start before returning; do not leave background jobs running.",
         ],
       });
       const userResult = user.result as unknown as UserDocResult;

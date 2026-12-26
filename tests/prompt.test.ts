@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { attemptPrompt } from "../src/agents/prompt.js";
+import { attemptPrompt, parseAttemptResult } from "../src/agents/prompt.js";
 import { composeBuildPrompt } from "../src/build/skill-composition.js";
 import { ATTEMPT_ENVELOPE, composeRolePrompt } from "../src/tasks/index.js";
 import { taskFor } from "./helpers/agents.js";
@@ -96,5 +96,23 @@ describe("composeRolePrompt", () => {
 
     const build = attemptPrompt(taskFor("build"));
     expect(build).not.toContain("must satisfy this JSON Schema exactly");
+  });
+});
+
+describe("parseAttemptResult", () => {
+  const first = { schema_version: 1, attempt_id: "first", status: "completed", head_sha: "a".repeat(40), summary: "first" };
+  const second = { schema_version: 1, attempt_id: "second", status: "completed", head_sha: "a".repeat(40), summary: "second" };
+
+  it("extracts the last attempt JSON when the answer repeats it or is wrapped in prose", () => {
+    expect(parseAttemptResult(`${JSON.stringify(first)}\n${JSON.stringify(second)}`, "OpenCode")).toMatchObject({ attempt_id: "second" });
+    const prose = `Here is the result {not json}:\n\`\`\`json\n${JSON.stringify(first)}\n\`\`\`\n${JSON.stringify(second)}\nDone {also not json}`;
+    expect(parseAttemptResult(prose, "OpenCode")).toMatchObject({ attempt_id: "second" });
+    expect(parseAttemptResult(`{"note":"braces { inside } string","value":1}\n${JSON.stringify(second)}`, "OpenCode"))
+      .toMatchObject({ attempt_id: "second" });
+  });
+
+  it("rejects text without a JSON object or with only invalid JSON", () => {
+    expect(() => parseAttemptResult("no json here", "OpenCode")).toThrowError(expect.objectContaining({ code: "provider_output_invalid" }));
+    expect(() => parseAttemptResult("{not valid json}", "OpenCode")).toThrowError(expect.objectContaining({ code: "provider_output_invalid" }));
   });
 });

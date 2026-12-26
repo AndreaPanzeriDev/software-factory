@@ -44,6 +44,7 @@ export const ATTEMPT_ENVELOPE = [
   "- `checks` and `findings` stay empty: the Core records them itself from your `result`. An entry with a different shape fails the whole attempt.",
   "- `artifacts` stays empty unless the output contract asks for evidence. Each artifact needs id, type (test_log | screenshot | document | diagram | report | source | other), uri, sha256 (64 hexadecimal characters of the file), head_sha, media_type, privacy (local | review_required | publishable) and metadata (an object).",
   "- No other top-level field is accepted (never add a `prompt` or extra metadata field at the top level).",
+  "- Stop every server, browser or background process you start before returning; do not leave background jobs running.",
   "- Put what you could not verify in `uncertainties` and what is left in `remaining_work`; never invent facts to fill them.",
 ].join("\n");
 

@@ -573,6 +573,11 @@ details. This is not the same as `factory prune`.
   retry `work --run <run-id>` instead of fixing review findings.
 - **`provider_rate_limited`**: wait for the provider quota to return. Retries within
   the budget are automatic; the provider may report `retryAfterMs`.
+- **`provider_output_invalid` / slowed OpenCode lane**: the OpenCode adapter reads
+  the last complete attempt JSON across text parts and stops the CLI after its
+  terminal step, while role prompts ask agents to stop servers and browsers they
+  start. Rebuild the CLI to apply the fix; if a lane still fails, inspect the agent
+  output and retry.
 - **`provider_capability_missing`**: the chosen model lacks a role capability. For
   example `docs_user` needs `browser`, `docs_research` needs `web_search` or
   `web_fetch`. Pick a capable profile; for OpenCode declare capabilities honestly in

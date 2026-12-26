@@ -1,8 +1,11 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { OpenCodeProvider } from "../src/agents/opencode-provider.js";
 import type { AttemptResult } from "../src/contracts/generated/attempt-result.js";
 import { validAttemptResult } from "./helpers/contracts.js";
 import { taskFor } from "./helpers/agents.js";
+import { createTestWorkspace } from "./helpers/workspace.js";
 
 function streamFor(result: AttemptResult) {
   return [
@@ -59,6 +62,71 @@ describe("OpenCodeProvider", () => {
     await execution;
     expect(captured?.aborted).toBe(true);
   });
+
+  it("uses the last valid attempt when opencode repeats its final text", async () => {
+    const later = { ...validAttemptResult, summary: "Later answer" } as AttemptResult;
+    const stdout = [
+      JSON.stringify({ type: "text", part: { messageID: "m1", text: JSON.stringify(validAttemptResult) } }),
+      JSON.stringify({ type: "text", part: { messageID: "m2", text: JSON.stringify(validAttemptResult) } }),
+      JSON.stringify({ type: "text", part: { messageID: "m3", text: JSON.stringify(later).slice(0, 100) } }),
+      JSON.stringify({ type: "text", part: { messageID: "m3", text: JSON.stringify(later).slice(100) } }),
+      JSON.stringify({ type: "step_finish", part: { cost: 0, tokens: { input: 1, output: 1 } } }),
+    ].join("\n");
+    const provider = new OpenCodeProvider({ executor: async () => ({ stdout, stderr: "" }) });
+    const result = await provider.execute(taskFor("build"), { signal: new AbortController().signal, onEvent: () => undefined });
+    expect(result).toEqual(later);
+  });
+
+  it("asks the executor to stop after the terminal step even if the CLI stays alive", async () => {
+    const lines = [
+      JSON.stringify({ type: "text", part: { messageID: "m1", text: JSON.stringify(validAttemptResult) } }),
+      JSON.stringify({ type: "step_finish", part: { messageID: "m1", reason: "tool-calls" } }),
+      JSON.stringify({ type: "text", part: { messageID: "m2", text: JSON.stringify(validAttemptResult) } }),
+      JSON.stringify({ type: "step_finish", part: { messageID: "m2", reason: "stop", tokens: { input: 10, output: 5 }, cost: 0 } }),
+    ];
+    const stops: Array<boolean | void> = [];
+    const provider = new OpenCodeProvider({
+      executor: async (_args, options) => {
+        for (const line of lines) stops.push(options.onStdoutLine?.(line));
+        return { stdout: lines.join("\n"), stderr: "" };
+      },
+    });
+    const events: unknown[] = [];
+    const result = await provider.execute(taskFor("build"), {
+      signal: new AbortController().signal,
+      onEvent: (event) => events.push(event),
+    });
+    expect(result).toEqual(validAttemptResult);
+    expect(stops).toEqual([false, false, false, true]);
+    expect(events).toContainEqual({ type: "usage", inputTokens: 10, outputTokens: 5, cost: 0 });
+  });
+
+  it("terminates the real CLI once the terminal step is complete instead of waiting on leftover background jobs", async () => {
+    const workspace = await createTestWorkspace();
+    const previousPath = process.env.PATH;
+    try {
+      const binDir = resolve(workspace.root, "bin");
+      await mkdir(binDir, { recursive: true });
+      const script = resolve(binDir, "opencode");
+      const lines = [
+        JSON.stringify({ type: "text", part: { messageID: "m1", text: JSON.stringify(validAttemptResult) } }),
+        JSON.stringify({ type: "step_finish", part: { messageID: "m1", reason: "stop", cost: 0, tokens: { input: 10, output: 5 } } }),
+      ].join("\n");
+      await writeFile(script, `#!/usr/bin/env bash\ncat <<'EOF'\n${lines}\nEOF\nexec sleep 30\n`, { mode: 0o755 });
+      process.env.PATH = `${binDir}:${previousPath ?? ""}`;
+      const provider = new OpenCodeProvider({});
+      const started = Date.now();
+      const result = await provider.execute(taskFor("build", { workspace_path: workspace.root }), {
+        signal: new AbortController().signal,
+        onEvent: () => undefined,
+      });
+      expect(result).toEqual(validAttemptResult);
+      expect(Date.now() - started).toBeLessThan(5_000);
+    } finally {
+      process.env.PATH = previousPath;
+      await workspace.cleanup();
+    }
+  }, 10_000);
 
   it("reports an unavailable CLI without throwing from healthCheck", async () => {
     const provider = new OpenCodeProvider({ executor: async () => { throw new Error("missing"); } });

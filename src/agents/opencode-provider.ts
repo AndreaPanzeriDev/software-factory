@@ -1,23 +1,142 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { spawn } from "node:child_process";
 import { FactoryError } from "../errors/factory-error.js";
 import type { AttemptResult } from "../contracts/generated/attempt-result.js";
 import type { TaskEnvelope } from "../contracts/generated/task-envelope.js";
 import type { AdapterManifest, AgentExecutionOptions, AgentProvider, HealthResult, ModelDescriptor } from "./provider.js";
 import { attemptPrompt, parseAttemptResult } from "./prompt.js";
 
-const execFileAsync = promisify(execFile);
-export type OpenCodeExecutor = (args: string[], options: { cwd: string; signal?: AbortSignal; timeout?: number }) => Promise<{ stdout: string; stderr: string }>;
+const MAX_OUTPUT_BYTES = 20 * 1024 * 1024;
 
-const defaultExecutor: OpenCodeExecutor = async (args, options) => {
-  const result = await execFileAsync("opencode", args, {
+export type OpenCodeExecutor = (
+  args: string[],
+  options: {
+    cwd: string;
+    signal?: AbortSignal;
+    timeout?: number;
+    /** Called for each complete stdout line; returning true terminates the CLI early. */
+    onStdoutLine?: (line: string) => boolean | void;
+  },
+) => Promise<{ stdout: string; stderr: string }>;
+
+const defaultExecutor: OpenCodeExecutor = (args, options) => new Promise((resolve, reject) => {
+  const child = spawn("opencode", args, {
     cwd: options.cwd,
+    stdio: ["ignore", "pipe", "pipe"],
     ...(options.signal ? { signal: options.signal } : {}),
-    ...(options.timeout ? { timeout: options.timeout } : {}),
-    maxBuffer: 20 * 1024 * 1024,
   });
-  return { stdout: result.stdout, stderr: result.stderr };
-};
+  let stdout = "";
+  let stderr = "";
+  let pending = "";
+  let stopped = false;
+  let timedOut = false;
+  let bufferExceeded = false;
+  let settled = false;
+  let killTimer: NodeJS.Timeout | undefined;
+
+  const terminate = (): void => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill("SIGTERM");
+    killTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    }, 2_000);
+    killTimer.unref?.();
+  };
+  const timer = options.timeout
+    ? setTimeout(() => {
+        timedOut = true;
+        terminate();
+      }, options.timeout)
+    : undefined;
+  timer?.unref?.();
+
+  const settle = (action: () => void): void => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    if (killTimer) clearTimeout(killTimer);
+    action();
+  };
+  const excessOutput = (): boolean => Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > MAX_OUTPUT_BYTES;
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdout += chunk;
+    if (excessOutput()) {
+      bufferExceeded = true;
+      terminate();
+      return;
+    }
+    pending += chunk;
+    let newline = pending.indexOf("\n");
+    while (newline >= 0) {
+      const line = pending.slice(0, newline);
+      pending = pending.slice(newline + 1);
+      if (options.onStdoutLine?.(line) === true) {
+        stopped = true;
+        terminate();
+        return;
+      }
+      newline = pending.indexOf("\n");
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+    if (excessOutput()) {
+      bufferExceeded = true;
+      terminate();
+    }
+  });
+  child.on("error", (error) => {
+    settle(() => reject(Object.assign(error, { stdout, stderr })));
+  });
+  child.on("close", (code, signal) => {
+    if (settled) return;
+    if (stopped) {
+      settle(() => resolve({ stdout, stderr }));
+      return;
+    }
+    if (timedOut) {
+      settle(() => reject(Object.assign(new Error(`opencode command timed out after ${options.timeout}ms`), {
+        code: "ETIMEDOUT",
+        killed: true,
+        signal,
+        stdout,
+        stderr,
+      })));
+      return;
+    }
+    if (bufferExceeded) {
+      settle(() => reject(Object.assign(new Error("opencode output exceeded maxBuffer"), {
+        code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+        stdout,
+        stderr,
+      })));
+      return;
+    }
+    if (code !== 0) {
+      settle(() => reject(Object.assign(new Error(`Command failed: opencode ${args.join(" ")}`), {
+        code,
+        signal,
+        killed: false,
+        stdout,
+        stderr,
+      })));
+      return;
+    }
+    settle(() => resolve({ stdout, stderr }));
+  });
+});
+
+/** A final step (not a tool-call continuation) means the answer is complete even if CLI cleanup lags. */
+function isTerminalStepLine(line: string): boolean {
+  try {
+    const event = JSON.parse(line) as { type?: string; part?: { reason?: string } };
+    return event.type === "step_finish" && event.part?.reason !== "tool-calls";
+  } catch {
+    return false;
+  }
+}
 
 const capabilities: ModelDescriptor["capabilities"] = {
   reasoning: "high",
@@ -91,6 +210,7 @@ export class OpenCodeProvider implements AgentProvider {
           cwd: task.workspace_path,
           signal,
           ...(task.budget.max_seconds ? { timeout: task.budget.max_seconds * 1000 } : {}),
+          onStdoutLine: isTerminalStepLine,
         });
         stdout = output.stdout;
         stderr = output.stderr;
@@ -99,7 +219,7 @@ export class OpenCodeProvider implements AgentProvider {
         throw openCodeFailure(failure.stdout ?? "", failure.stderr ?? failure.message ?? String(error), error);
       }
 
-      let text = "";
+      const textParts: Array<{ messageId?: string; text: string }> = [];
       let failure: OpenCodeFailure | undefined;
       for (const line of stdout.split("\n").filter(Boolean)) {
         let event: any;
@@ -108,7 +228,12 @@ export class OpenCodeProvider implements AgentProvider {
         } catch {
           continue;
         }
-        if (event.type === "text" && event.part?.text) text += event.part.text;
+        if (event.type === "text" && typeof event.part?.text === "string") {
+          textParts.push({
+            ...(typeof event.part.messageID === "string" ? { messageId: event.part.messageID } : {}),
+            text: event.part.text,
+          });
+        }
         if (event.type === "step_finish" && event.part?.tokens) {
           options.onEvent({
             type: "usage",
@@ -120,8 +245,22 @@ export class OpenCodeProvider implements AgentProvider {
         if (event.type === "error") failure = event.error ?? {};
       }
       if (failure) throw openCodeFailure("", `OpenCode reported an error: ${failure.message ?? "unknown"}`, undefined, failure);
-      if (!text) throw new FactoryError({ code: "provider_output_empty", message: `OpenCode returned no text: ${stderr}` });
-      return parseAttemptResult(text, "OpenCode");
+      if (textParts.length === 0) throw new FactoryError({ code: "provider_output_empty", message: `OpenCode returned no text: ${stderr}` });
+      const messages: Array<{ messageId?: string; text: string }> = [];
+      for (const part of textParts) {
+        const previous = messages[messages.length - 1];
+        if (part.messageId && previous?.messageId === part.messageId) previous.text += part.text;
+        else messages.push({ ...(part.messageId ? { messageId: part.messageId } : {}), text: part.text });
+      }
+      let lastError: unknown;
+      for (let index = messages.length - 1; index >= 0; index -= 1) {
+        try {
+          return parseAttemptResult(messages[index]!.text, "OpenCode");
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError;
     } finally {
       this.controllers.delete(task.attempt_id);
     }
