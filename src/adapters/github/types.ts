@@ -1,4 +1,5 @@
 import type { OperationContext } from "../../contracts/generated/operation-context.js";
+import type { ProjectStatus } from "../../projects/project-status.js";
 
 export interface Issue {
   number: number;
@@ -38,6 +39,7 @@ export interface Check {
 export interface ProjectItem {
   issueNumber: number;
   status: string;
+  statusOptionId?: string;
 }
 
 export interface MergeResult {
@@ -76,7 +78,7 @@ export interface GitHubWriter {
   addComment(number: number, body: string, operation: OperationContext): Promise<Comment>;
   createPullRequest(input: PullRequestInput, operation: OperationContext): Promise<PullRequest>;
   updatePullRequest(number: number, input: Partial<PullRequestInput>, operation: OperationContext): Promise<PullRequest>;
-  setProjectStatus(input: { issueNumber: number; status: string }, operation: OperationContext): Promise<void>;
+  setProjectStatus(input: { issueNumber: number; status: ProjectStatus }, operation: OperationContext): Promise<void>;
   mergeTestPullRequest(number: number, operation: OperationContext): Promise<MergeResult>;
   reconcileOperation(idempotencyKey: string): Promise<RemoteOperationState>;
 }

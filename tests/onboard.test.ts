@@ -80,7 +80,7 @@ function createOnboardRunner(root: string, state: FakeState): CommandRunner {
           const body = JSON.parse(options.input ?? "{}") as { query: string; variables: Record<string, unknown> };
           if (body.query.includes("updateProjectV2Field")) {
             state.options = (body.variables.options as Array<{ id?: string; name: string; color: string; description: string }>).map((option) => ({
-              ...(option.id ? { id: option.id } : { id: `new-${option.name}` }),
+              ...(option.id ? { id: option.id } : { id: `new-${option.name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}` }),
               name: option.name,
               color: option.color,
               description: option.description,
@@ -188,14 +188,20 @@ describe("runOnboard offline orchestration", () => {
       expect(result.branches).toEqual({ production: "master", test: "test", testCreated: true });
       expect(result.githubProject).toMatchObject({ owner: "test-owner", number: 42 });
       expect(state.options.map((option) => option.name)).toEqual([
+        "Todo",
         "Backlog",
-        "Ready",
         "In Progress",
-        "Pull Request",
+        "Review",
         "Done",
       ]);
-      expect(state.options.find((option) => option.name === "Ready")?.id).toBe("todo-id");
-      expect(state.options.some((option) => option.name === "Todo")).toBe(false);
+      expect(state.options.find((option) => option.name === "Todo")?.id).toBe("todo-id");
+      expect(result.statusColumns).toEqual({
+        backlog: "new-backlog",
+        ready: "todo-id",
+        in_progress: "new-in-progress",
+        review: "new-review",
+        done: "new-done",
+      });
       const statusUpdates = state.calls.filter((call) => call.command === "gh"
         && call.args[0] === "api"
         && call.args[1] === "graphql"
@@ -205,13 +211,15 @@ describe("runOnboard offline orchestration", () => {
         variables: { options: Array<{ id?: string; name: string; color: string; description: string }> };
       }).variables;
       expect(updateVariables.options.map((option) => option.name)).toEqual([
+        "Todo",
         "Backlog",
-        "Ready",
         "In Progress",
-        "Pull Request",
+        "Review",
         "Done",
       ]);
-      expect(updateVariables.options.find((option) => option.name === "Ready")?.id).toBe("todo-id");
+      // Existing options keep their id/name/color: nothing is renamed or reordered.
+      expect(updateVariables.options[0]).toMatchObject({ id: "todo-id", name: "Todo", color: "BLUE", description: "to do" });
+      expect(updateVariables.options.slice(1).every((option) => option.id === undefined)).toBe(true);
 
       const localPath = resolve(root, ".factory/local.json");
       const localMode = (await stat(localPath)).mode & 0o777;
@@ -223,9 +231,17 @@ describe("runOnboard offline orchestration", () => {
       const projectJson = JSON.parse(await readFile(resolve(root, ".factory/project.json"), "utf8")) as {
         providers: { default_profile: string };
         branches: { production: string; test: string };
+        project: { github_project: { status_columns?: Record<string, string> } };
       };
       expect(projectJson.providers.default_profile).toBe("local");
       expect(projectJson.branches.test).toBe("test");
+      expect(projectJson.project.github_project.status_columns).toEqual({
+        backlog: "new-backlog",
+        ready: "todo-id",
+        in_progress: "new-in-progress",
+        review: "new-review",
+        done: "new-done",
+      });
 
       // local.json is gitignored and never committed; project.json is committed.
       const trackedLocal = await git(root, ["ls-files", ".factory/local.json"]);
@@ -250,6 +266,130 @@ describe("runOnboard offline orchestration", () => {
         && call.args[0] === "api"
         && call.args[1] === "graphql"
         && (call.input ?? "").includes("updateProjectV2Field")).length).toBe(updatesBeforeRerun);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it("asks the user to map existing Status columns and creates missing ones with editable names", async () => {
+    const workspace = await createTestWorkspace();
+    try {
+      const root = await makeLocalRepo(workspace.root);
+      const state = freshState();
+      state.remoteBranches.add("test");
+      state.options = [
+        { id: "opt-ideas", name: "Ideas", color: "GRAY", description: "custom backlog" },
+        { id: "opt-todo", name: "Todo", color: "BLUE", description: "default" },
+        { id: "opt-doing", name: "Doing", color: "YELLOW", description: "custom doing" },
+      ];
+      const runner = createOnboardRunner(root, state);
+      const selections = ["id:opt-ideas", "id:opt-todo", "id:opt-doing", "new", "new"];
+      const enteredNames = ["In review", ""];
+      const selectQuestions: string[] = [];
+      const inputQuestions: string[] = [];
+      const prompter = {
+        async select(question: string, _choices: ReadonlyArray<{ value: string; label: string }>): Promise<string> {
+          selectQuestions.push(question);
+          return selections.shift() ?? "new";
+        },
+        async input(question: string, _defaultValue?: string): Promise<string> {
+          inputQuestions.push(question);
+          return enteredNames.shift() ?? "";
+        },
+        async confirm(): Promise<boolean> {
+          return false;
+        },
+      };
+      const result = await runOnboard(
+        {
+          projectRoot: root,
+          yes: false,
+          githubProject: 42,
+          model: "deepseek-v4.1-flash",
+          verify: ["true"],
+          skipProviderCheck: true,
+          skipVerifyRun: true,
+          commit: false,
+        },
+        { runner, prompter, env: { FACTORY_HOME: workspace.factoryHome } },
+      );
+      expect(selectQuestions).toHaveLength(5);
+      expect(selectQuestions.join("\n")).toContain('"backlog"');
+      expect(selectQuestions.join("\n")).toContain('"review"');
+      expect(inputQuestions).toHaveLength(2);
+      expect(result.statusColumns).toEqual({
+        backlog: "opt-ideas",
+        ready: "opt-todo",
+        in_progress: "opt-doing",
+        review: "new-in-review",
+        done: "new-done",
+      });
+      expect(state.options.map((option) => option.name)).toEqual(["Ideas", "Todo", "Doing", "In review", "Done"]);
+      expect(state.options.slice(0, 3).map((option) => option.id)).toEqual(["opt-ideas", "opt-todo", "opt-doing"]);
+      const projectJson = JSON.parse(await readFile(resolve(root, ".factory/project.json"), "utf8")) as {
+        project: { github_project: { status_columns: Record<string, string> } };
+      };
+      expect(projectJson.project.github_project.status_columns).toEqual(result.statusColumns);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it("maps custom columns non-interactively with explicit name/ID overrides", async () => {
+    const workspace = await createTestWorkspace();
+    try {
+      const root = await makeLocalRepo(workspace.root);
+      const state = freshState();
+      state.options = [
+        { id: "i1", name: "Ideas", color: "GRAY", description: "" },
+        { id: "r1", name: "Queue", color: "GREEN", description: "" },
+        { id: "p1", name: "Doing", color: "YELLOW", description: "" },
+      ];
+      const runner = createOnboardRunner(root, state);
+      const result = await runOnboard(
+        {
+          projectRoot: root,
+          yes: true,
+          githubProject: 42,
+          statusColumns: {
+            backlog: "i1",
+            ready: "Queue",
+            in_progress: "p1",
+            review: "In review",
+            done: "Done",
+          },
+          skipProviderCheck: true,
+          skipVerifyRun: true,
+          commit: false,
+        },
+        { runner, env: { FACTORY_HOME: workspace.factoryHome } },
+      );
+      expect(result.statusColumns).toEqual({
+        backlog: "i1",
+        ready: "r1",
+        in_progress: "p1",
+        review: "new-in-review",
+        done: "new-done",
+      });
+      expect(state.options.map((option) => option.name)).toEqual(["Ideas", "Queue", "Doing", "In review", "Done"]);
+      expect(state.options.slice(0, 3).map((option) => option.id)).toEqual(["i1", "r1", "p1"]);
+      const updatesBefore = state.calls.filter((call) => call.command === "gh"
+        && call.args[0] === "api"
+        && call.args[1] === "graphql"
+        && (call.input ?? "").includes("updateProjectV2Field")).length;
+      expect(updatesBefore).toBe(1);
+
+      // Re-running without flags reuses the saved option-ID mapping instead of creating duplicates.
+      const second = await runOnboard(
+        { projectRoot: root, yes: true, githubProject: 42, skipProviderCheck: true, skipVerifyRun: true, commit: false },
+        { runner, env: { FACTORY_HOME: workspace.factoryHome } },
+      );
+      expect(second.statusColumns).toEqual(result.statusColumns);
+      expect(state.options.map((option) => option.name)).toEqual(["Ideas", "Queue", "Doing", "In review", "Done"]);
+      expect(state.calls.filter((call) => call.command === "gh"
+        && call.args[0] === "api"
+        && call.args[1] === "graphql"
+        && (call.input ?? "").includes("updateProjectV2Field")).length).toBe(updatesBefore);
     } finally {
       await workspace.cleanup();
     }

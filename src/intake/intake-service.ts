@@ -6,7 +6,7 @@ import type { IntakeResult } from "../contracts/generated/intake-result.js";
 import type { TaskEnvelope } from "../contracts/generated/task-envelope.js";
 import type { GitHubReader, GitHubWriter } from "../adapters/github/types.js";
 import type { WorkItemRecord, WorkRepository } from "../persistence/work.js";
-import { PROJECT_STATUS } from "../projects/project-status.js";
+import { PROJECT_STATUS, type ProjectStatus } from "../projects/project-status.js";
 import { InputRequestRepository } from "../persistence/input-requests.js";
 import { attemptPrompt } from "../agents/prompt.js";
 import { formatClarificationHistory, normalizeQuestionPrompts } from "../questions/index.js";
@@ -134,7 +134,7 @@ export class IntakeService {
     workItemId: string;
     github: GitHubReader & GitHubWriter;
     labels?: string[];
-    backlogStatus?: string;
+    backlogStatus?: ProjectStatus;
   }): Promise<WorkItemRecord> {
     const workItem = this.repository.getWorkItem(input.workItemId);
     if (workItem.githubIssueNumber !== null) return workItem;

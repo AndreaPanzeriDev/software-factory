@@ -101,7 +101,7 @@ After building, invoke `node dist/cli/main.js <command>` (or the installed `fact
 
 ```text
 doctor
-onboard [--yes] [--provider <opencode|claude_code|codex|openrouter>] [--model <model>] [--verify <command>...] [--dry-run]
+onboard [--yes] [--provider <opencode|claude_code|codex|openrouter>] [--model <model>] [--github-project <number>] [--status-backlog <column>] [--status-ready <column>] [--status-in-progress <column>] [--status-review <column>] [--status-done <column>] [--verify <command>...] [--dry-run]
 init --id <id> --name <name> --repository <owner/name> --github-project <number>
 setup --id <id> --name <name> --repository <owner/name> --github-project <number> [--verify <command>...]
 setup --show
@@ -141,7 +141,7 @@ sentry issues [--limit <number>] [--query <sentry-query>]
 
 `start` initializes the local Core and migrations; `worker` runs board-driven scheduling passes (`--every` repeats them) rather than a daemon. The `run` command is the deprecated M1 stub with deterministic stub skills; `work` is the command that drives a real run.
 
-The GitHub Project board has five canonical Status columns: `Backlog`, `Ready`, `In Progress`, `Pull Request`, `Done`. Onboarding renames the default `Todo` option to `Ready` (preserving its id) and adds `Pull Request` in order. Dragging a card to `Ready` is the explicit human authorization for `worker`; the card moves to `In Progress` when the run starts, `Pull Request` when the production PR is opened, and `Done` only after the production merge is verified. The temporary test-branch PR does not move the card. For an already existing Project or repository setup, see [Existing project, existing board or existing local config](docs/user/installation.md#existing-project-board-or-repository-configuration): pass `--github-project <n>` to `onboard` (`setup` alone does not update board columns), stop the worker during migration and beware that old `Todo` cards become `Ready`.
+The factory uses five logical board stages — `backlog`, `ready`, `in_progress`, `review`, `done` — whose default column names are `Backlog`, `Ready`, `In Progress`, `Review`, `Done`. Onboarding adapts to the user's existing GitHub Project: it asks which existing `Status` column maps to each stage, never renames/deletes/reorders existing options, and asks to create any missing column with the default name (editable by the user). The mapping is stored in `.factory/project.json` as `project.github_project.status_columns` with GitHub **option IDs**, so later column renames keep working. `--yes` uses explicit `--status-*` flags when given, otherwise matches canonical/legacy names and creates missing defaults. Dragging a card to the mapped `ready` column is the explicit human authorization for `worker`; a card moves to `in_progress` when the run starts, `review` when the production PR is opened, and `done` only after the verified production merge. The temporary test-branch PR does not move the card. For an already existing Project or repository setup, see [Existing project, existing board or existing local config](docs/user/installation.md#existing-project-board-or-repository-configuration): pass `--github-project <n>` to `onboard` (`setup` alone does not inspect or map board columns).
 
 The default personal state directory is `~/.factory` (`%APPDATA%/Factory` on Windows). Tests always override it with an isolated temporary directory.
 
@@ -199,12 +199,12 @@ Three local channels share the same batch ledger and can only close a batch once
 
 The pre-run roles are available as commands, each routing its role like `work`:
 
-- `factory intake draft` turns a request into a reviewable draft work item; `factory intake approve` creates the GitHub issue only after explicit approval and puts it in the `Backlog` column;
-- `factory plan draft` stores a draft plan and its vertical tickets; `factory plan approve` and `factory plan publish` publish them in dependency order into the `Backlog` column, never authorizing Ready;
+- `factory intake draft` turns a request into a reviewable draft work item; `factory intake approve` creates the GitHub issue only after explicit approval and puts it in the mapped `backlog` column (default `Backlog`);
+- `factory plan draft` stores a draft plan and its vertical tickets; `factory plan approve` and `factory plan publish` publish them in dependency order into the mapped `backlog` column, never authorizing Ready;
 - `factory research` answers a documentation question and requires every cited source to be recorded;
-- `factory ready` (or `work --authorize`) is the explicit human authorization that makes a work item Ready; `factory ready` also moves the card to `Ready` when the issue exists.
+- `factory ready` (or `work --authorize`) is the explicit human authorization that makes a work item Ready; `factory ready` also moves the card to the mapped `ready` column when the issue exists.
 
-`factory worker` is one scheduling pass driven by the board: it reads the GitHub Project items in `Ready`, imports missing work items from their issues, starts each run (up to `execution.max_concurrent_runs`) and immediately moves the card to `In Progress`. It also observes runs waiting at `awaiting_master_merge`: when a human merged the production PR, it verifies the merge and moves the card to `Done`. Every outcome is **mirrored as an idempotent comment on the GitHub issue**. Cards in `Backlog` are ignored, and a run that fails stays `In Progress` with a comment so a human can move the card back to `Ready` to retry. `--every <seconds>` repeats passes with a pause.
+`factory worker` is one scheduling pass driven by the board: it reads the GitHub Project items in the mapped `ready` column, imports missing work items from their issues, starts each run (up to `execution.max_concurrent_runs`) and immediately moves the card to the mapped `in_progress` column. It also observes runs waiting at `awaiting_master_merge`: when a human merged the production PR, it verifies the merge and moves the card to the mapped `done` column. Every outcome is **mirrored as an idempotent comment on the GitHub issue**. Cards outside the mapped stages are ignored, and a run that fails stays in `in_progress` with a comment so a human can move the card back to `ready` to retry. `--every <seconds>` repeats passes with a pause.
 
 `factory prune [--run <id>]` removes feature worktrees and role scratch directories of terminal runs (`done`, `cancelled`, `failed`); active runs and non-terminal worktrees are refused and never touched.
 
@@ -252,7 +252,7 @@ npx pnpm@12.30.1 check:internal-skills    # verify it is current
 Intake, planning and research run **before** any run exists, so they use project-scoped attempts (`project_attempts`) instead of run attempts. Their results are validated against role schemas (`schemas/intake-result.schema.json`, `plan-result.schema.json`, `research-result.schema.json`) and the Core applies every side effect:
 
 - a draft becomes a GitHub issue only after explicit approval, through an idempotent remote operation;
-- published tickets go to the `Backlog` column in dependency order and are never authorized as Ready;
+- published tickets go to the mapped `backlog` column in dependency order and are never authorized as ready;
 - `ready_authorized_at` is set only by an explicit human authorization (running `factory ready`, `work --authorize`, or moving the card to `Ready` for the worker);
 - `runPreflight` is deterministic and blocks a run when the issue, acceptance criteria, authorization, blockers, active-run or verification configuration is missing.
 
@@ -320,7 +320,7 @@ Commands run without a shell, and adapters are injectable (`fetch`, process laun
 `GhGitHubProvider` implements the same reader/writer contract as the in-memory stub, using the authenticated `gh` CLI:
 
 - reads issues, comments, pull requests, diffs, checks and project items (paginated);
-- writes issues, comments, pull requests and project status, embedding a hidden operation marker in created issues, comments and pull requests so a lost response can be reconciled;
+- writes issues, comments, pull requests and project status, embedding a hidden operation marker in created issues, comments and pull requests so a lost response can be reconciled; board updates use the configured Status option IDs (falling back to default/legacy column names for projects without a mapping);
 - merges **only** a pull request whose base is the configured test branch, at the expected HEAD; a pull request targeting the production branch is refused;
 - distinguishes a missing CLI, a command failure and an unknown outcome (which stops retries until reconciliation).
 

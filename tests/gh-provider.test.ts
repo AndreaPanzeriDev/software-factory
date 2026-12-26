@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { GhGitHubProvider, githubReadiness, type GhExecutor, type GhResult } from "../src/adapters/github/index.js";
+import { PROJECT_STATUS } from "../src/projects/project-status.js";
 
 const operation = {
   run_id: "run-1",
@@ -91,7 +92,7 @@ describe("GhGitHubProvider reads", () => {
             repositoryOwner: {
               projectV2: {
                 items: page === 1
-                  ? { pageInfo: { hasNextPage: true, endCursor: "cursor-1" }, nodes: [{ content: { number: 1 }, fieldValueByName: { name: "Ready" } }] }
+                  ? { pageInfo: { hasNextPage: true, endCursor: "cursor-1" }, nodes: [{ content: { number: 1 }, fieldValueByName: { name: "Ready", optionId: "ready-id" } }] }
                   : { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ content: { number: 2 }, fieldValueByName: { name: "Done" } }, { content: null, fieldValueByName: null }] },
               },
             },
@@ -100,7 +101,10 @@ describe("GhGitHubProvider reads", () => {
       }
       return jsonReply({ data: {} });
     });
-    expect(await github.getProjectItems(7)).toEqual([{ issueNumber: 1, status: "Ready" }, { issueNumber: 2, status: "Done" }]);
+    expect(await github.getProjectItems(7)).toEqual([
+      { issueNumber: 1, status: "Ready", statusOptionId: "ready-id" },
+      { issueNumber: 2, status: "Done" },
+    ]);
     expect(page).toBe(2);
   });
 });
@@ -189,8 +193,8 @@ describe("GhGitHubProvider writes", () => {
 
   it("reuses the existing project item, sets the status and caches the Status field lookup", async () => {
     let itemExists = false;
-    let itemStatus: string | null = null;
-    const statusByOption = new Map([["O1", "Backlog"], ["O2", "Ready"]]);
+    let itemOption: string | null = null;
+    const statusByOption = new Map([["O1", "Backlog"], ["O2", "Ready"], ["O3", "Pull Request"]]);
     const { gh, github } = provider((args) => {
       const query = queryOf(args);
       if (query.startsWith("query($owner:String!,$number:Int!){repositoryOwner")) {
@@ -199,7 +203,20 @@ describe("GhGitHubProvider writes", () => {
         return jsonReply({
           data: {
             repositoryOwner: {
-              projectV2: { id: "P1", fields: { nodes: [{ id: "F1", name: "Status", options: [{ id: "O1", name: "Backlog" }, { id: "O2", name: "Ready" }] }] } },
+              projectV2: {
+                id: "P1",
+                fields: {
+                  nodes: [{
+                    id: "F1",
+                    name: "Status",
+                    options: [
+                      { id: "O1", name: "Backlog" },
+                      { id: "O2", name: "Ready" },
+                      { id: "O3", name: "Pull Request" },
+                    ],
+                  }],
+                },
+              },
             },
           },
         });
@@ -209,8 +226,8 @@ describe("GhGitHubProvider writes", () => {
           data: {
             node: {
               projectItems: {
-                nodes: itemExists
-                  ? [{ id: "I1", project: { id: "P1" }, fieldValueByName: itemStatus ? { name: itemStatus } : null }]
+                nodes: itemExists && itemOption
+                  ? [{ id: "I1", project: { id: "P1" }, fieldValueByName: { name: statusByOption.get(itemOption), optionId: itemOption } }]
                   : [],
               },
             },
@@ -222,29 +239,107 @@ describe("GhGitHubProvider writes", () => {
         return jsonReply({ data: { addProjectV2ItemById: { item: { id: "I1" } } } });
       }
       if (query.includes("updateProjectV2ItemFieldValue")) {
-        const option = args.find((arg) => arg.startsWith("option="))?.slice("option=".length) ?? "";
-        itemStatus = statusByOption.get(option) ?? option;
+        itemExists = true;
+        itemOption = args.find((arg) => arg.startsWith("option="))?.slice("option=".length) ?? null;
         return jsonReply({ data: { projectV2Item: { id: "I1" } } });
       }
       if (args[0] === "api" && args[1]?.startsWith("repos/")) return jsonReply({ node_id: "N1" });
       return jsonReply({});
     });
-    await github.setProjectStatus({ issueNumber: 9, status: "Backlog" }, operation);
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.backlog }, operation);
     const update = gh.calls.find((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))!;
     expect(update).toContain("option=O1");
     expect(update).toContain("field=F1");
     expect(gh.calls.filter((args) => queryOf(args).includes("addProjectV2ItemById"))).toHaveLength(1);
 
-    await github.setProjectStatus({ issueNumber: 9, status: "Ready" }, operation);
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.ready }, operation);
     expect(gh.calls.filter((args) => queryOf(args).includes("addProjectV2ItemById"))).toHaveLength(1);
     expect(gh.calls.filter((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))).toHaveLength(2);
     expect(gh.calls.at(-1)).toContain("option=O2");
 
+    // Legacy Pull Request column still satisfies the review stage when no explicit mapping exists.
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.review }, operation);
+    expect(gh.calls.at(-1)).toContain("option=O3");
+
     // Re-setting the current status is a no-op.
-    await github.setProjectStatus({ issueNumber: 9, status: "Ready" }, operation);
-    expect(gh.calls.filter((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))).toHaveLength(2);
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.review }, operation);
+    expect(gh.calls.filter((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))).toHaveLength(3);
     expect(gh.calls.filter((args) => queryOf(args).includes("fields(first:50)"))).toHaveLength(1);
-    await expect(github.setProjectStatus({ issueNumber: 9, status: "Missing" }, operation)).rejects.toMatchObject({ code: "project_status_unknown" });
+    await expect(github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.done }, operation))
+      .rejects.toMatchObject({ code: "project_status_column_missing", details: { stage: "done" } });
+  });
+
+  it("uses configured Status column option IDs regardless of their names", async () => {
+    const gh = new FakeGh((args) => {
+      const query = queryOf(args);
+      if (query.startsWith("query($owner:String!,$number:Int!){repositoryOwner")) {
+        return jsonReply({
+          data: {
+            repositoryOwner: {
+              projectV2: {
+                id: "P1",
+                fields: {
+                  nodes: [{
+                    id: "F1",
+                    name: "Status",
+                    options: [
+                      { id: "opt-backlog", name: "Ideas" },
+                      { id: "opt-ready", name: "Queue" },
+                      { id: "opt-progress", name: "Doing" },
+                      { id: "opt-review", name: "In review" },
+                      { id: "opt-done", name: "Shipped" },
+                    ],
+                  }],
+                },
+              },
+            },
+          },
+        });
+      }
+      if (query.includes("node(id:$content)")) return jsonReply({ data: { node: { projectItems: { nodes: [] } } } });
+      if (query.includes("addProjectV2ItemById")) return jsonReply({ data: { addProjectV2ItemById: { item: { id: "I1" } } } });
+      if (query.includes("updateProjectV2ItemFieldValue")) return jsonReply({ data: { projectV2Item: { id: "I1" } } });
+      if (args[0] === "api" && args[1]?.startsWith("repos/")) return jsonReply({ node_id: "N1" });
+      return jsonReply({});
+    });
+    const github = new GhGitHubProvider({
+      repository: "acme/portal",
+      owner: "acme",
+      projectNumber: 7,
+      testBranch: "test",
+      executor: gh,
+      statusColumns: {
+        backlog: "opt-backlog",
+        ready: "opt-ready",
+        in_progress: "opt-progress",
+        review: "opt-review",
+        done: "opt-done",
+      },
+    });
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.inProgress }, operation);
+    expect(gh.calls.find((args) => queryOf(args).includes("updateProjectV2ItemFieldValue"))).toContain("option=opt-progress");
+
+    const broken = new GhGitHubProvider({
+      repository: "acme/portal",
+      owner: "acme",
+      projectNumber: 7,
+      testBranch: "test",
+      executor: new FakeGh((args) => {
+        if (queryOf(args).startsWith("query($owner:String!,$number:Int!){repositoryOwner")) {
+          return jsonReply({
+            data: {
+              repositoryOwner: {
+                projectV2: { id: "P1", fields: { nodes: [{ id: "F1", name: "Status", options: [{ id: "opt-backlog", name: "Ideas" }] }] } },
+              },
+            },
+          });
+        }
+        return jsonReply({});
+      }),
+      statusColumns: { backlog: "opt-backlog", ready: "missing-id", in_progress: "opt-progress", review: "opt-review", done: "opt-done" },
+    });
+    await expect(broken.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.ready }, operation))
+      .rejects.toMatchObject({ code: "project_status_column_missing", details: { stage: "ready", optionId: "missing-id" } });
   });
 
   it("keeps digit-only status option IDs as strings in GraphQL variables", async () => {
@@ -278,7 +373,7 @@ describe("GhGitHubProvider writes", () => {
       return jsonReply({});
     });
 
-    await github.setProjectStatus({ issueNumber: 9, status: "Done" }, operation);
+    await github.setProjectStatus({ issueNumber: 9, status: PROJECT_STATUS.done }, operation);
 
     const lookup = gh.calls.find((args) => queryOf(args).includes("repositoryOwner"))!;
     expect(lookup[lookup.indexOf("number=7") - 1]).toBe("-F");

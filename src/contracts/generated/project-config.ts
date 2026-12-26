@@ -30,6 +30,7 @@ export interface ProjectConfig {
     github_project: {
       owner: string;
       number: number;
+      status_columns?: StatusColumns;
     };
   };
   branches: {
@@ -153,6 +154,13 @@ export interface ProjectConfig {
   questions?: {
     github_mirror?: boolean;
   };
+}
+export interface StatusColumns {
+  backlog: string;
+  ready: string;
+  in_progress: string;
+  review: string;
+  done: string;
 }
 export interface RoleProvider {
   profile: string;

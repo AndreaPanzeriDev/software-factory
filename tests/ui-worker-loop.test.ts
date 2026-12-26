@@ -54,7 +54,7 @@ describe("Factory UI with its built-in worker", () => {
       title: "Create answer.txt",
       body: `Create answer.txt with 42.\n\n## Acceptance criteria\n\n- [ ] ${CRITERION}`,
     }, { run_id: "seed", idempotency_key: "seed:ui-issue", request_hash: "a".repeat(64) });
-    await github.setProjectStatus({ issueNumber: issue.number, status: "Ready" }, {
+    await github.setProjectStatus({ issueNumber: issue.number, status: "ready" }, {
       run_id: "seed",
       idempotency_key: "seed:ui-ready",
       request_hash: "a".repeat(64),

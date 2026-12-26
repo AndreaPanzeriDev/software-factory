@@ -97,6 +97,25 @@ describe("project configuration", () => {
     await expect(resolveValid(project)).rejects.toMatchObject({ code: "config_repository_mismatch" });
   });
 
+  it("accepts Status column option ID mappings and rejects duplicate targets", async () => {
+    const mapped = structuredClone(validProjectConfig) as typeof validProjectConfig & {
+      project: { github_project: { status_columns?: Record<string, string> } };
+    };
+    mapped.project.github_project.status_columns = {
+      backlog: "opt-backlog",
+      ready: "opt-ready",
+      in_progress: "opt-progress",
+      review: "opt-review",
+      done: "opt-done",
+    };
+    const resolved = await resolveValid(mapped);
+    expect(resolved.config.project.github_project.status_columns).toEqual(mapped.project.github_project.status_columns);
+
+    const duplicate = structuredClone(mapped);
+    duplicate.project.github_project.status_columns!.done = "opt-review";
+    await expect(resolveValid(duplicate)).rejects.toMatchObject({ code: "config_duplicate_status_column" });
+  });
+
   it("loads .factory/project.json and local.json from disk", async () => {
     const workspace = await createTestWorkspace();
     try {

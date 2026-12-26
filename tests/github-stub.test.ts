@@ -84,13 +84,15 @@ describe("StubGitHubProvider", () => {
     expect(await provider.getProjectItems(1)).toHaveLength(0);
   });
 
-  it("supports comments and project status updates", async () => {
-    const provider = new StubGitHubProvider();
+  it("supports comments and project status updates with mapped columns", async () => {
+    const provider = new StubGitHubProvider("example-org/portal", {
+      review: { name: "In review", optionId: "opt-review" },
+    });
     const issue = await provider.createIssue({ title: "Bug", body: "Bug body" }, operation("run-1:create-issue"));
     const comment = await provider.addComment(issue.number, "QA passed", operation("run-1:comment"));
     expect(comment.body).toBe("QA passed");
-    await provider.setProjectStatus({ issueNumber: issue.number, status: "QA" }, operation("run-1:status"));
-    expect(await provider.getProjectItems(1)).toEqual([{ issueNumber: issue.number, status: "QA" }]);
+    await provider.setProjectStatus({ issueNumber: issue.number, status: "review" }, operation("run-1:status"));
+    expect(await provider.getProjectItems(1)).toEqual([{ issueNumber: issue.number, status: "In review", statusOptionId: "opt-review" }]);
   });
 
   it("does not expose a master merge method", () => {

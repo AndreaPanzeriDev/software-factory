@@ -130,6 +130,11 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .option("--name <name>", "Project display name")
     .option("--repository <owner/name>", "GitHub repository (defaults to origin remote)")
     .option("--github-project <number>", "Existing open GitHub Project number", Number)
+    .option("--status-backlog <column>", "Status column name or option ID for the backlog stage")
+    .option("--status-ready <column>", "Status column name or option ID for the ready stage")
+    .option("--status-in-progress <column>", "Status column name or option ID for the in_progress stage")
+    .option("--status-review <column>", "Status column name or option ID for the review stage")
+    .option("--status-done <column>", "Status column name or option ID for the done stage")
     .option("--project-title <title>", "Title when creating a new GitHub Project")
     .option("--production <branch>", "Production branch (defaults to repository default branch)")
     .option("--test <branch>", "Test branch (created from production on origin if missing)", "test")
@@ -162,6 +167,17 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
         ...(options.name ? { name: options.name as string } : {}),
         ...(options.repository ? { repository: options.repository as string } : {}),
         ...(options.githubProject ? { githubProject: options.githubProject as number } : {}),
+        ...(options.statusBacklog || options.statusReady || options.statusInProgress || options.statusReview || options.statusDone
+          ? {
+              statusColumns: {
+                ...(options.statusBacklog ? { backlog: options.statusBacklog as string } : {}),
+                ...(options.statusReady ? { ready: options.statusReady as string } : {}),
+                ...(options.statusInProgress ? { in_progress: options.statusInProgress as string } : {}),
+                ...(options.statusReview ? { review: options.statusReview as string } : {}),
+                ...(options.statusDone ? { done: options.statusDone as string } : {}),
+              },
+            }
+          : {}),
         ...(options.projectTitle ? { projectTitle: options.projectTitle as string } : {}),
         ...(options.production ? { production: options.production as string } : {}),
         ...(options.model ? { model: options.model as string } : {}),
@@ -330,6 +346,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
           owner: config.project.github_project.owner,
           projectNumber: config.project.github_project.number,
           testBranch: config.branches.test,
+          ...(config.project.github_project.status_columns ? { statusColumns: config.project.github_project.status_columns } : {}),
         });
         const result = await bootstrapDocumentation({
           database: context.database,
@@ -610,6 +627,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
           owner: config.project.github_project.owner,
           projectNumber: config.project.github_project.number,
           testBranch: config.branches.test,
+          ...(config.project.github_project.status_columns ? { statusColumns: config.project.github_project.status_columns } : {}),
         });
         const operations = context.repository
           .listRemoteOperations(options.run ? { runId: options.run as string } : {})
@@ -707,7 +725,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .description("Create the GitHub issue of a draft after explicit human approval")
     .requiredOption("--work-item <id>", "Draft work item id")
     .option("--label <label...>", "Issue labels")
-    .option("--backlog-status <status>", "Project status in the Backlog column", "Backlog")
+    .option("--backlog-status <status>", "Factory stage for new issues (backlog, ready, in_progress, review, done)", "backlog")
     .action(async (options) => {
       await withContext(runtime, async (context) => {
         const workItem = await executeIntakeApprove(context, {
@@ -745,7 +763,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .description("Publish an approved plan as GitHub issues in the Backlog column; never authorizes Ready")
     .requiredOption("--plan <id>", "Plan id")
     .option("--label <label...>", "Issue labels")
-    .option("--backlog-status <status>", "Project status in the Backlog column", "Backlog")
+    .option("--backlog-status <status>", "Factory stage for new issues (backlog, ready, in_progress, review, done)", "backlog")
     .action(async (options) => {
       await withContext(runtime, async (context) => {
         const published = await executePlanPublish(context, {
