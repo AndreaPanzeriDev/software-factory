@@ -583,6 +583,11 @@ details. This is not the same as `factory prune`.
   repeat an unknown mutation blindly.
 - **`work_item_criteria_missing`**: add `- [ ] ...` items to the issue body or pass
   `--accept` flags; check headers and checklist syntax.
+- **Run stopped in `review`**: inspect the reason/findings in the JSON `detail` and `next`.
+  A `changes_requested` review with `blocker` or `should_fix` build/qa findings is routed
+  back to `building`/`qa` automatically; only human decisions, unassessed prior findings
+  or an `unverified` conclusion remain in `review`. Re-running `work --run` without fixing
+  the reported findings only re-reviews the same HEAD.
 - **`dashboard_invalid`**: the generated dashboard referenced the network, used inline
   handlers or `eval`, had an unsupported file or called an endpoint outside the Core
   API. Fix the files or regenerate with `ui generate`.

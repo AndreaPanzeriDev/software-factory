@@ -59,3 +59,9 @@ Return exactly one JSON object with the standard attempt fields plus `result`:
 `prior_findings` must contain one entry for every prior finding id given in the task, even
 when the list is empty. Use `conclusion: "unverified"` when you could not judge; never
 approve what you did not verify.
+
+Use `conclusion: "changes_requested"` when any build/qa-owned `blocker` or `should_fix`
+finding must be fixed before approval: the Core routes the run back to `building` or `qa`
+even when the finding is `should_fix`, and only `Over-engineering` never blocks. Use
+`conclusion: "approved"` when the remaining observations are only nits or
+over-engineering that do not require changes.

@@ -191,6 +191,7 @@ export class ReviewService {
     const reasons: string[] = [];
     const findings: string[] = [];
     const blockers: Array<{ owner: "build" | "qa"; id: string }> = [];
+    const requestedFixes: Array<{ owner: "build" | "qa"; id: string }> = [];
     let unverified = false;
     const round = this.repository.nextReviewRound(run.id);
     const recordFinding = (finding: {
@@ -230,6 +231,9 @@ export class ReviewService {
         blockers.push({ owner: prior.owner === "qa" ? "qa" : "build", id: prior.id });
         reasons.push(`prior finding not fixed: ${prior.id}`);
       }
+      if (assessment.status === "not_fixed" && prior.owner !== "human" && prior.class !== "Over-engineering" && ["blocker", "should_fix"].includes(prior.severity)) {
+        requestedFixes.push({ owner: prior.owner === "qa" ? "qa" : "build", id: prior.id });
+      }
     }
 
     for (const finding of result.findings) {
@@ -253,6 +257,9 @@ export class ReviewService {
       if (blocking) {
         blockers.push({ owner, id });
         reasons.push(`blocking finding: ${finding.description}`);
+      }
+      if (finding.class !== "Over-engineering" && ["blocker", "should_fix"].includes(finding.severity)) {
+        requestedFixes.push({ owner, id });
       }
     }
 
@@ -306,15 +313,29 @@ export class ReviewService {
     }
 
     const outcome: ReviewOutcome = { status: "approved", reasons, findings, review: attempt, ...(rerun ? { rerun } : {}) };
+    const bounce = (target: "building" | "qa", ids: string[], reason: string): void => {
+      const payload = { findings: ids };
+      if (target === "building") this.workflow.bounceToBuild(run.id, { headSha, reason, payload });
+      else this.workflow.bounceToQa(run.id, { headSha, reason, payload });
+    };
     if (blockers.length > 0) {
       const target = blockers.some((blocker) => blocker.owner === "build") ? "building" : "qa";
-      const payload = { findings: blockers.map((blocker) => blocker.id) };
-      if (target === "building") this.workflow.bounceToBuild(run.id, { headSha, reason: "review blockers", payload });
-      else this.workflow.bounceToQa(run.id, { headSha, reason: "review blockers", payload });
+      bounce(target, blockers.map((blocker) => blocker.id), "review blockers");
       return { ...outcome, status: "changes_requested", target };
     }
-    if (unverified || result.conclusion !== "approved") {
+    if (unverified) {
       if (result.conclusion !== "approved") reasons.push(`reviewer conclusion: ${result.conclusion}`);
+      return { ...outcome, status: "unverified" };
+    }
+    if (result.conclusion === "changes_requested" && requestedFixes.length > 0) {
+      const target = requestedFixes.some((fix) => fix.owner === "build") ? "building" : "qa";
+      const ids = [...new Set(requestedFixes.map((fix) => fix.id))];
+      reasons.push(`reviewer requested changes: ${ids.join(", ")}`);
+      bounce(target, ids, "review changes requested");
+      return { ...outcome, status: "changes_requested", target };
+    }
+    if (result.conclusion !== "approved") {
+      reasons.push(`reviewer conclusion: ${result.conclusion}`);
       return { ...outcome, status: "unverified" };
     }
     this.workflow.dispatch("REVIEW_PASSED", run.id, { headSha });

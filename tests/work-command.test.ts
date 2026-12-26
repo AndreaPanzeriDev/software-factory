@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { StubGitHubProvider } from "../src/adapters/github/index.js";
 import { approveLocal } from "../src/cli/run-command.js";
 import { openCliContext, type CliContext, type CliRuntime } from "../src/cli/runtime.js";
-import { executeWork, type WorkDependencies } from "../src/cli/work-command.js";
+import { executeWork, nextAction, type WorkDependencies } from "../src/cli/work-command.js";
+import type { RunRecord } from "../src/persistence/runs.js";
 import { createEnvironment, type ProcessLauncher, type StartedProcess } from "../src/environments/index.js";
 import { conformingBehaviours } from "../src/evals/index.js";
 import { writeProjectConfiguration } from "../src/setup/index.js";
@@ -174,6 +175,17 @@ describe("factory work", () => {
     } finally {
       await fixture.release();
     }
+  });
+
+  it("explains why a review is stopped instead of suggesting a blind retry", () => {
+    const next = nextAction(
+      { id: "run-1", state: "review" } as RunRecord,
+      "reviewer conclusion: changes_requested",
+    );
+    expect(next).toContain("Review did not approve the current HEAD");
+    expect(next).toContain("reviewer conclusion: changes_requested");
+    expect(next).toContain("Fix the review findings or human decision");
+    expect(next).toContain("factory work --run run-1");
   });
 
   it("continues a run at a human gate without acting on its own", async () => {

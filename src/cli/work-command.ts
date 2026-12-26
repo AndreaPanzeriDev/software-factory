@@ -164,8 +164,12 @@ async function resolveWorkItem(
   return options.authorize ? work.authorizeReady(item.id) : item;
 }
 
-export function nextAction(run: RunRecord): string | undefined {
+export function nextAction(run: RunRecord, reviewDetail?: string): string | undefined {
   switch (run.state) {
+    case "review": {
+      const reason = reviewDetail?.trim() ? ` (${reviewDetail.trim().slice(0, 600)})` : "";
+      return `Review did not approve the current HEAD${reason}. Fix the review findings or human decision before retrying; re-running alone only re-reviews the same HEAD: factory work --run ${run.id}`;
+    }
     case "preview":
       return `Point your environment at the worktree, then confirm it: factory work --run ${run.id} --confirm-preview`;
     case "local_approval":
@@ -455,7 +459,7 @@ export async function executeWork(
     }
   }
 
-  const next = nextAction(run);
+  const next = nextAction(run, lastOutcome?.detail);
   return {
     runId,
     workItemId: item.id,

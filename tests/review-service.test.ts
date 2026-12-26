@@ -135,6 +135,121 @@ describe("ReviewService", () => {
     }
   });
 
+  it("routes should_fix findings back to their owner when the reviewer requests changes", async () => {
+    const build = await createReviewHarness();
+    try {
+      const provider = new RoleProvider({
+        review: (task) => attempt(task, {
+          result: {
+            ...approved,
+            conclusion: "changes_requested",
+            findings: [{
+              class: "Gap",
+              severity: "should_fix",
+              owner: "build",
+              location: "style.css:106",
+              description: "bottom safe-area inset is not reserved",
+              evidence: ["style.css:106"],
+            }],
+          },
+        }),
+      });
+      const outcome = await build.review.executeReview({ runId: build.runId, provider, project });
+      expect(outcome).toMatchObject({ status: "changes_requested", target: "building" });
+      expect(outcome.reasons.join(" ")).toContain("reviewer requested changes");
+      expect(build.database.workflow.getRun(build.runId).state).toBe("building");
+      expect(build.database.repository.listFindings(build.runId)).toHaveLength(1);
+    } finally {
+      await cleanup(build);
+    }
+
+    const qa = await createReviewHarness();
+    try {
+      qa.database.repository.recordFinding({
+        id: "run-review-F1-1",
+        runId: qa.runId,
+        reviewRound: 1,
+        owner: "qa",
+        class: "Verification miss",
+        severity: "should_fix",
+        location: "tests",
+        description: "missing assertion",
+        evidence: [],
+        introducedHeadSha: qa.headSha,
+      });
+      const provider = new RoleProvider({
+        review: (task) => attempt(task, {
+          result: {
+            ...approved,
+            conclusion: "changes_requested",
+            prior_findings: [{ id: "run-review-F1-1", status: "not_fixed", evidence: ["tests:1"] }],
+          },
+        }),
+      });
+      const outcome = await qa.review.executeReview({ runId: qa.runId, provider, project });
+      expect(outcome).toMatchObject({ status: "changes_requested", target: "qa" });
+      expect(qa.database.workflow.getRun(qa.runId).state).toBe("qa");
+      expect(qa.database.repository.listFindings(qa.runId)[0]).toMatchObject({ status: "not_fixed" });
+    } finally {
+      await cleanup(qa);
+    }
+  });
+
+  it("keeps should_fix observations non-blocking when the reviewer approves", async () => {
+    const harness = await createReviewHarness();
+    try {
+      const provider = new RoleProvider({
+        review: (task) => attempt(task, {
+          result: {
+            ...approved,
+            conclusion: "approved",
+            findings: [{
+              class: "Gap",
+              severity: "should_fix",
+              owner: "build",
+              location: "style.css:106",
+              description: "cosmetic follow-up",
+              evidence: [],
+            }],
+          },
+        }),
+      });
+      const outcome = await harness.review.executeReview({ runId: harness.runId, provider, project });
+      expect(outcome.status).toBe("approved");
+      expect(harness.database.workflow.getRun(harness.runId).state).toBe("preview");
+    } finally {
+      await cleanup(harness);
+    }
+  });
+
+  it("does not bounce for over-engineering changes_requested and explains the review reason", async () => {
+    const harness = await createReviewHarness();
+    try {
+      const provider = new RoleProvider({
+        review: (task) => attempt(task, {
+          result: {
+            ...approved,
+            conclusion: "changes_requested",
+            findings: [{
+              class: "Over-engineering",
+              severity: "should_fix",
+              owner: "build",
+              location: "export.ts",
+              description: "unused helper",
+              evidence: [],
+            }],
+          },
+        }),
+      });
+      const outcome = await harness.review.executeReview({ runId: harness.runId, provider, project });
+      expect(outcome.status).toBe("unverified");
+      expect(outcome.reasons.join(" ")).toContain("reviewer conclusion: changes_requested");
+      expect(harness.database.workflow.getRun(harness.runId).state).toBe("review");
+    } finally {
+      await cleanup(harness);
+    }
+  });
+
   it("does not approve when a prior finding was not assessed", async () => {
     const harness = await createReviewHarness();
     try {

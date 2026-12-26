@@ -288,7 +288,7 @@ Findings are stored with a review round, an owner and a severity:
 1. **Prior findings first.** Every open finding from earlier rounds is given to the reviewer; the Core requires one assessment per id (`fixed`, `not_fixed`, `no_longer_applies` with `file:line` evidence) and updates the stored finding. An unknown id or a missing assessment stops the review.
 2. **Independent judgement.** The reviewer forms its own hypotheses from the criteria and the raw diff before reading the builder's and QA's reports, and reruns verification itself.
 3. **Core rerun.** When verification commands are supplied, the Core reruns them in a detached worktree at the reviewed HEAD; a failure is a blocking QA finding.
-4. **Routing.** A blocking finding owned by `build` returns the run to `building`; one owned by `qa` returns it to `qa`. Over-engineering never blocks; a blocking finding owned by a human, an unassessed prior finding or an `unverified` conclusion keeps the run in `review`.
+4. **Routing.** A `blocker` finding owned by `build` returns the run to `building`; one owned by `qa` returns it to `qa`. A `conclusion: "changes_requested"` with any build/qa-owned `blocker` or `should_fix` finding (new or prior `not_fixed`) also routes the run back to `building`/`qa`. Over-engineering never blocks; a human decision, an unassessed prior finding or an `unverified` conclusion keeps the run in `review` with a `next` action explaining that the findings must be fixed before retrying.
 
 The reviewer is read-only on the branch, like QA: scratch files go to a sibling directory and any worktree change rejects the attempt.
 
