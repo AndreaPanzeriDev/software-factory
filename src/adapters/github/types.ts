@@ -38,6 +38,7 @@ export interface Check {
 
 export interface ProjectItem {
   issueNumber: number;
+  title?: string;
   status: string;
   statusOptionId?: string;
 }

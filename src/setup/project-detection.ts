@@ -52,6 +52,16 @@ export function mergeGitignore(existing: string, required: readonly string[] = D
   return `${parts.join("\n")}\n`;
 }
 
+const AGENT_INTEGRATION_PATHS = [
+  ".mcp.json",
+  ".claude/skills/factory/SKILL.md",
+  ".codex/config.toml",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "opencode.json",
+  ".factory/agent/INSTRUCTIONS.md",
+] as const;
+
 export function isOnlyOnboardChanges(statusPorcelain: string): boolean {
   return statusPorcelain
     .split("\n")
@@ -59,7 +69,10 @@ export function isOnlyOnboardChanges(statusPorcelain: string): boolean {
     .every((line) => {
       const raw = line.slice(3).trim().replace(/^"|"$/g, "");
       const target = raw.includes(" -> ") ? raw.split(" -> ").at(-1)! : raw;
-      return target === ".gitignore" || target.startsWith(".factory/") || target.startsWith("software-factory/");
+      return target === ".gitignore"
+        || target.startsWith(".factory/")
+        || target.startsWith("software-factory/")
+        || (AGENT_INTEGRATION_PATHS as readonly string[]).includes(target);
     });
 }
 
