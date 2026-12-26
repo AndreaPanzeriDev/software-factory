@@ -35,6 +35,7 @@ export async function openCliContext(runtime: CliRuntime, options: { lock?: bool
   try {
     const database = openFactoryDatabase(paths.database);
     const repository = new RunRepository(database);
+    if (lock) repository.recoverInterruptedAttempts();
     return {
       runtime,
       paths,

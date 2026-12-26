@@ -164,7 +164,13 @@ async function resolveWorkItem(
   return options.authorize ? work.authorizeReady(item.id) : item;
 }
 
-export function nextAction(run: RunRecord, reviewDetail?: string): string | undefined {
+export function nextAction(run: RunRecord, reviewDetail?: string, failure?: AdvanceError): string | undefined {
+  if (failure) {
+    if (failure.code === "attempt_already_active") {
+      return `Run ${run.id} stopped because a previous attempt is still marked active (${failure.message}). Interrupted attempts are cleared under the Core lock when the next command starts; retry after recovery: factory work --run ${run.id}`;
+    }
+    return `Run ${run.id} stopped with ${failure.code}: ${failure.message}. Resolve the failure, then continue: factory work --run ${run.id}`;
+  }
   switch (run.state) {
     case "review": {
       const reason = reviewDetail?.trim() ? ` (${reviewDetail.trim().slice(0, 600)})` : "";
@@ -183,6 +189,8 @@ export function nextAction(run: RunRecord, reviewDetail?: string): string | unde
     case "blocked":
     case "paused":
       return `Resolve the state and continue: factory work --run ${run.id}`;
+    case "failed":
+      return `The run failed; resolve the failure before retrying: factory work --run ${run.id}`;
     case "done":
       return undefined;
     default:
@@ -459,7 +467,7 @@ export async function executeWork(
     }
   }
 
-  const next = nextAction(run, lastOutcome?.detail);
+  const next = nextAction(run, lastOutcome?.detail, lastOutcome?.error);
   return {
     runId,
     workItemId: item.id,

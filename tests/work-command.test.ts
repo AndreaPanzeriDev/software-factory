@@ -8,6 +8,7 @@ import { executeWork, nextAction, type WorkDependencies } from "../src/cli/work-
 import type { RunRecord } from "../src/persistence/runs.js";
 import { createEnvironment, type ProcessLauncher, type StartedProcess } from "../src/environments/index.js";
 import { conformingBehaviours } from "../src/evals/index.js";
+import { GitRepository } from "../src/git/git-repository.js";
 import { writeProjectConfiguration } from "../src/setup/index.js";
 import { approvedReview, technicalBehaviour, userBehaviour } from "./helpers/documentation.js";
 import { RoleProvider } from "./helpers/providers.js";
@@ -25,6 +26,8 @@ interface Fixture {
   context: CliContext;
   dependencies: WorkDependencies;
   github: StubGitHubProvider;
+  /** Simulates a process restart: drops the lock and reopens the Core context. */
+  reopen(): Promise<CliContext>;
   release(): Promise<void>;
 }
 
@@ -78,14 +81,23 @@ async function prepared(): Promise<Fixture> {
     docs_review: approvedReview,
   });
   const github = new StubGitHubProvider();
+  let current = context;
 
   return {
-    context,
+    get context() {
+      return current;
+    },
     github,
     dependencies: { providerFactory: () => provider, github, environment },
+    reopen: async () => {
+      if (current.database.open) current.database.close();
+      await current.release();
+      current = await openCliContext(runtime);
+      return current;
+    },
     release: async () => {
-      context.database.close();
-      await context.release();
+      if (current.database.open) current.database.close();
+      await current.release();
       await workspace.cleanup();
     },
   };
@@ -186,6 +198,107 @@ describe("factory work", () => {
     expect(next).toContain("reviewer conclusion: changes_requested");
     expect(next).toContain("Fix the review findings or human decision");
     expect(next).toContain("factory work --run run-1");
+  });
+
+  it("does not describe a technical failure as review findings", () => {
+    const next = nextAction(
+      { id: "run-1", state: "review" } as RunRecord,
+      "attempt_already_active: Run run-1 already has an active attempt",
+      { code: "attempt_already_active", message: "Run run-1 already has an active attempt" },
+    );
+    expect(next).toContain("previous attempt is still marked active");
+    expect(next).toContain("retry after recovery");
+    expect(next).toContain("factory work --run run-1");
+    expect(next).not.toContain("Fix the review findings");
+
+    const generic = nextAction(
+      { id: "run-1", state: "qa" } as RunRecord,
+      "provider_rate_limited: slow down",
+      { code: "provider_rate_limited", message: "slow down" },
+    );
+    expect(generic).toContain("provider_rate_limited");
+    expect(generic).toContain("Resolve the failure");
+    expect(generic).not.toContain("Fix the review findings");
+  });
+
+  it("recovers attempts left by an interrupted process when the Core lock is reacquired and continues the run", async () => {
+    const fixture = await prepared();
+    try {
+      const initial = await executeWork(fixture.context, {
+        issue: 12,
+        title: "Create answer.txt",
+        body: "The project must contain a file named answer.txt with the text 42.",
+        accept: [CRITERION],
+        authorize: true,
+      }, fixture.dependencies);
+      expect(initial.state).toBe("local_approval");
+
+      const projectId = "portal";
+      fixture.context.repository.createWorkItem({
+        id: "issue-13",
+        projectId,
+        githubIssueNumber: 13,
+        title: "Recovered run",
+        body: "The project must contain a file named answer.txt with the text 42.",
+        acceptanceCriteria: [CRITERION],
+      });
+      fixture.context.repository.createRun({
+        id: "run-crash",
+        workItemId: "issue-13",
+        projectId,
+        baseBranch: "master",
+        testBranch: "test",
+        baseSha: fixture.context.repository.getRun(initial.runId).baseSha,
+        skillBundleVersion: "skills-test",
+        policyVersion: "policy-test",
+        configHash: "f".repeat(64),
+      });
+      const git = new GitRepository({ repositoryPath: fixture.context.runtime.cwd });
+      await git.createWorktree({
+        worktreePath: git.worktreePathFor("run-crash"),
+        branch: "factory/run-crash",
+        baseBranch: "master",
+      });
+      fixture.context.workflow.dispatch("PREFLIGHT_PASSED", "run-crash");
+      fixture.context.repository.completeAnalysis("run-crash", "Recovered analysis");
+      const attemptBase = {
+        runId: "run-crash",
+        role: "build",
+        provider: "role-provider",
+        model: "stub-model",
+        skillVersions: {},
+        input: {},
+      };
+      fixture.context.repository.createAttempt({ id: "attempt-crashed", ordinal: 1, ...attemptBase });
+      fixture.context.repository.startAttempt("run-crash", "attempt-crashed");
+      fixture.context.repository.createAttempt({ id: "attempt-orphan", ordinal: 2, ...attemptBase });
+      expect(fixture.context.repository.getRun("run-crash").activeAttemptId).toBe("attempt-crashed");
+
+      await fixture.reopen();
+      expect(fixture.context.repository.getRun("run-crash").activeAttemptId).toBeNull();
+      const recovered = fixture.context.database.prepare(
+        "SELECT id, status, error_code, ended_at FROM attempts WHERE run_id = 'run-crash' ORDER BY ordinal",
+      ).all();
+      expect(recovered).toEqual([
+        expect.objectContaining({
+          id: "attempt-crashed", status: "failed", error_code: "interrupted_process_exit", ended_at: expect.any(String),
+        }),
+        expect.objectContaining({
+          id: "attempt-orphan", status: "failed", error_code: "interrupted_process_exit", ended_at: expect.any(String),
+        }),
+      ]);
+
+      const resumed = await executeWork(fixture.context, { runId: "run-crash" }, fixture.dependencies);
+      expect(resumed.failure).toBeUndefined();
+      expect(resumed).toMatchObject({ runId: "run-crash", state: "local_approval", stop: "human_gate" });
+      expect(resumed.steps).toEqual(expect.arrayContaining(["build", "qa", "review", "preview", "documentation"]));
+      const latestBuild = fixture.context.database.prepare(
+        "SELECT status FROM attempts WHERE run_id = 'run-crash' AND role = 'build' ORDER BY ordinal DESC LIMIT 1",
+      ).get();
+      expect(latestBuild).toMatchObject({ status: "succeeded" });
+    } finally {
+      await fixture.release();
+    }
   });
 
   it("continues a run at a human gate without acting on its own", async () => {

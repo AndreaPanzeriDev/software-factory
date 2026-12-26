@@ -232,6 +232,33 @@ export class RunRepository extends RemoteOperationRepository {
     );
   }
 
+  deleteQueuedAttempt(attemptId: string): void {
+    this.database.prepare("DELETE FROM attempts WHERE id = ? AND status = 'queued'").run(attemptId);
+  }
+
+  /**
+   * Clears execution leftovers after a Core process was interrupted. Callers must
+   * hold the exclusive Core lock, so no other process can own a running attempt.
+   */
+  recoverInterruptedAttempts(timestamp = now()): { attempts: number; projectAttempts: number; runs: number } {
+    return this.database.transaction(() => {
+      const attempts = this.database.prepare(`UPDATE attempts
+        SET status = 'failed', error_code = 'interrupted_process_exit', ended_at = ?
+        WHERE status IN ('running', 'queued')`).run(timestamp);
+      const projectAttempts = this.database.prepare(`UPDATE project_attempts
+        SET status = 'failed', error_code = 'interrupted_process_exit', ended_at = ?
+        WHERE status IN ('running', 'queued')`).run(timestamp);
+      const runs = this.database.prepare(`UPDATE runs
+        SET active_attempt_id = NULL, updated_at = ?
+        WHERE active_attempt_id IS NOT NULL`).run(timestamp);
+      return {
+        attempts: Number(attempts.changes),
+        projectAttempts: Number(projectAttempts.changes),
+        runs: Number(runs.changes),
+      };
+    })();
+  }
+
   startAttempt(runId: string, attemptId: string): void {
     const timestamp = now();
     this.database.transaction(() => {

@@ -421,6 +421,13 @@ factory worker --every 60
 Stop it with Ctrl+C between passes. The pass holds the Core lock while running, so do
 not start another factory command simultaneously.
 
+If a crash, closed terminal or container restart interrupted a pass, nothing needs manual
+database repair: the next command that acquires `core.lock` marks leftover `running` or
+`queued` attempts as `failed` (`interrupted_process_exit`) and clears the run's active
+attempt before continuing. An attempt that could not start is discarded instead of
+leaving a queued row behind. Retry `factory work --run <run-id>` (or the next worker pass)
+to resume.
+
 ## Recovering remote operations
 
 Every mutation on GitHub (issue, comment, pull request, merge, push) is recorded in
@@ -561,6 +568,9 @@ details. This is not the same as `factory prune`.
 
 - **Run stopped at `failed`**: read `failure.code`, `failure.message` and `details`.
   `work` exits `1`; `remote-ops` helps with GitHub mutations; retry `work --run`.
+- **`attempt_already_active`**: a previous process was interrupted while an attempt was
+  running. The next command taking `core.lock` recovers the stale attempt automatically;
+  retry `work --run <run-id>` instead of fixing review findings.
 - **`provider_rate_limited`**: wait for the provider quota to return. Retries within
   the budget are automatic; the provider may report `retryAfterMs`.
 - **`provider_capability_missing`**: the chosen model lacks a role capability. For

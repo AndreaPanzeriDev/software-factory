@@ -24,6 +24,35 @@ describe("AgentRunner", () => {
     }
   });
 
+  it("discards the queued attempt when start is refused by an active attempt", async () => {
+    const harness = await createDatabaseHarness();
+    try {
+      harness.repository.createAttempt({
+        id: "attempt-active",
+        runId: "run-1",
+        role: "build",
+        ordinal: 1,
+        provider: "stub",
+        model: "stub-model",
+        skillVersions: {},
+        input: {},
+      });
+      harness.repository.startAttempt("run-1", "attempt-active");
+      const runner = new AgentRunner(harness.repository);
+      await expect(runner.execute({
+        provider: new StubProvider({ scenarios: { build: { headSha } } }),
+        task: taskFor("build"),
+        skillVersions: {},
+      })).rejects.toMatchObject({ code: "attempt_already_active" });
+      expect(harness.database.prepare("SELECT id, status FROM attempts ORDER BY ordinal").all()).toEqual([
+        { id: "attempt-active", status: "running" },
+      ]);
+      expect(harness.repository.getRun("run-1").activeAttemptId).toBe("attempt-active");
+    } finally {
+      await harness.cleanup();
+    }
+  });
+
   it("rejects malformed output and records the failed attempt", async () => {
     const harness = await createDatabaseHarness();
     try {

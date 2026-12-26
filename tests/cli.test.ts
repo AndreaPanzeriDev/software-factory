@@ -160,6 +160,79 @@ describe("factory CLI", () => {
     }
   });
 
+  it("recovers interrupted attempts only when a command holds the Core lock", async () => {
+    const { workspace, harness } = await createCliHarness();
+    const first = await openCliContext(harness.runtime);
+    try {
+      first.repository.createProject({
+        id: "portal",
+        name: "Portal",
+        repositoryOwner: "example-org",
+        repositoryName: "portal",
+        repositoryRemote: "https://github.com/example-org/portal",
+        githubProjectOwner: "example-org",
+        githubProjectNumber: 1,
+        config: {},
+        configHash: "f".repeat(64),
+      });
+      first.repository.createWorkItem({
+        id: "work-1",
+        projectId: "portal",
+        githubIssueNumber: 42,
+        title: "Example",
+        body: "Example issue",
+        acceptanceCriteria: ["It works"],
+      });
+      first.repository.createRun({
+        id: "run-1",
+        workItemId: "work-1",
+        projectId: "portal",
+        baseBranch: "master",
+        testBranch: "test",
+        baseSha: "c".repeat(40),
+        skillBundleVersion: "skills-1",
+        policyVersion: "policy-1",
+        configHash: "f".repeat(64),
+      });
+      const attemptBase = {
+        runId: "run-1",
+        role: "build",
+        provider: "stub",
+        model: "stub-model",
+        skillVersions: {},
+        input: {},
+      };
+      first.repository.createAttempt({ id: "attempt-running", ordinal: 1, ...attemptBase });
+      first.repository.startAttempt("run-1", "attempt-running");
+      first.repository.createAttempt({ id: "attempt-queued", ordinal: 2, ...attemptBase });
+
+      // Another Core process holds the lock: it must fail without touching the attempts.
+      await expect(openCliContext(harness.runtime)).rejects.toMatchObject({ code: "factory_locked" });
+      expect(first.database.prepare("SELECT id, status FROM attempts ORDER BY ordinal").all()).toEqual([
+        { id: "attempt-running", status: "running" },
+        { id: "attempt-queued", status: "queued" },
+      ]);
+      expect(first.repository.getRun("run-1").activeAttemptId).toBe("attempt-running");
+    } finally {
+      first.database.close();
+      await first.release();
+    }
+    const next = await openCliContext(harness.runtime);
+    try {
+      expect(next.repository.getRun("run-1").activeAttemptId).toBeNull();
+      expect(next.database.prepare(
+        "SELECT id, status, error_code FROM attempts ORDER BY ordinal",
+      ).all()).toEqual([
+        { id: "attempt-running", status: "failed", error_code: "interrupted_process_exit" },
+        { id: "attempt-queued", status: "failed", error_code: "interrupted_process_exit" },
+      ]);
+    } finally {
+      next.database.close();
+      await next.release();
+      await workspace.cleanup();
+    }
+  });
+
   it("rejects duplicate initialization", async () => {
     const { workspace, harness } = await createCliHarness();
     try {

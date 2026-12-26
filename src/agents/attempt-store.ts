@@ -25,6 +25,8 @@ export interface AttemptStore {
   prepare(task: TaskEnvelope): { ordinal: number };
   create(input: AttemptCreateInput): void;
   start(attemptId: string): void;
+  /** Removes an attempt that was created but could not be started. */
+  discard(attemptId: string): void;
   emit(task: TaskEnvelope, event: AgentEvent): void;
   complete(input: { attemptId: string; status: AttemptCompletionStatus; output?: unknown; errorCode?: string }): void;
   validateResult(task: TaskEnvelope, result: AttemptResult): void;
@@ -61,6 +63,10 @@ export class RunAttemptStore implements AttemptStore {
     const row = this.repository.database.prepare("SELECT run_id FROM attempts WHERE id = ?").get(attemptId) as { run_id: string } | undefined;
     if (!row) throw new FactoryError({ code: "attempt_not_found", message: `Attempt not found: ${attemptId}` });
     this.repository.startAttempt(row.run_id, attemptId);
+  }
+
+  discard(attemptId: string): void {
+    this.repository.deleteQueuedAttempt(attemptId);
   }
 
   emit(task: TaskEnvelope, event: AgentEvent): void {
@@ -127,6 +133,10 @@ export class ProjectAttemptStore implements AttemptStore {
     const result = this.database.prepare("UPDATE project_attempts SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'")
       .run(new Date().toISOString(), attemptId);
     if (result.changes !== 1) throw new FactoryError({ code: "attempt_state_conflict", message: `Attempt cannot start: ${attemptId}` });
+  }
+
+  discard(attemptId: string): void {
+    this.database.prepare("DELETE FROM project_attempts WHERE id = ? AND status = 'queued'").run(attemptId);
   }
 
   emit(_task: TaskEnvelope, _event: AgentEvent): void {

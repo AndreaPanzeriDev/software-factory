@@ -56,7 +56,12 @@ export class BaseAgentRunner {
       skillVersions: input.skillVersions,
       input: task,
     });
-    this.store.start(task.attempt_id);
+    try {
+      this.store.start(task.attempt_id);
+    } catch (error) {
+      this.store.discard(task.attempt_id);
+      throw error;
+    }
 
     const controller = new AbortController();
     let timedOut = false;
