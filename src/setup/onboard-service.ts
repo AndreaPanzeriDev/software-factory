@@ -22,6 +22,7 @@ import { readLocalConfigOptional, writeLocalConfig } from "./local-config-store.
 import { writeProjectConfiguration } from "./setup-service.js";
 import type { SetupAnswers } from "./setup-service.js";
 import type { ProjectStatus, StatusColumns } from "../projects/project-status.js";
+import { installAgentIntegrations, type AgentClient, type AgentIntegrationResult } from "./agent-integration.js";
 
 export interface OnboardOptions {
   projectRoot: string;
@@ -53,6 +54,10 @@ export interface OnboardOptions {
   skipProviderCheck?: boolean;
   /** Explicit mapping of factory stages to existing/new Project Status column IDs or names. */
   statusColumns?: Partial<Record<ProjectStatus, string>>;
+  /** Agent clients whose project-local MCP integration should be installed. */
+  agents?: AgentClient[];
+  /** Optional explicit argv for the MCP server written into agent configs. */
+  agentCommand?: string[];
 }
 
 export interface OnboardDependencies {
@@ -76,6 +81,7 @@ export interface OnboardResult {
   health: Array<{ profile: string; provider: string; status: string }>;
   files: { project: string; local: string; gitignore: string };
   commit: { requested: boolean; created: boolean; pushed: boolean; sha?: string };
+  integrations?: AgentIntegrationResult;
   warnings: string[];
   next: string[];
 }
@@ -569,6 +575,15 @@ export async function runOnboard(
       });
     }
 
+    const integrations = !dryRun && options.agents && options.agents.length > 0
+      ? await installAgentIntegrations({
+          projectRoot: root,
+          clients: options.agents,
+          ...(options.agentCommand ? { command: options.agentCommand } : {}),
+          env,
+        })
+      : undefined;
+
     const projectConfig = dryRun
       ? undefined
       : (JSON.parse(await readFile(projectPath, "utf8")) as { preview: { adapter: string; url: string } });
@@ -589,11 +604,15 @@ export async function runOnboard(
       health,
       files: { project: projectPath, local: localPath, gitignore: gitignorePath },
       commit: { requested: options.commit !== false, created: committed, pushed, ...(commitSha ? { sha: commitSha } : {}) },
+      ...(integrations ? { integrations } : {}),
       warnings,
       next: [
         "factory doctor",
         "factory providers --check",
-        "Create an issue with acceptance criteria (- [ ] ...), then run: factory work --issue <number> --authorize",
+        integrations
+          ? "Open your coding agent in this repository and ask it to list the factory tasks, or create and take one through its factory tools"
+          : "Install the agent MCP integration: factory agent install --agent claude_code,codex,opencode",
+        "Create an issue with acceptance criteria (- [ ] ...), move it to Ready, then ask your agent to take it",
       ],
     };
   } finally {

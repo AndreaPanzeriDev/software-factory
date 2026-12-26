@@ -91,7 +91,7 @@ export async function executeAnswer(
       requestId: batch.id,
       runId: batch.runId,
       state: context.workflow.getRun(batch.runId).state,
-      next: `The worker (or factory ui serve with its worker) resumes it automatically, or run: factory work --run ${batch.runId}`,
+      next: `Answers saved; resume with: factory work --run ${batch.runId} (or factory sync)`,
     };
   }
 

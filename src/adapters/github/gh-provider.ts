@@ -38,7 +38,7 @@ interface ProjectItemsData {
       items: {
         pageInfo: { hasNextPage: boolean; endCursor: string | null };
         nodes: Array<{
-          content: { number?: number } | null;
+          content: { number?: number; title?: string } | null;
           fieldValueByName: { name?: string; optionId?: string } | null;
         }>;
       };
@@ -198,8 +198,8 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
 
   private async projectItemsPage(projectNumber: number, after: string | null): Promise<{ items: ProjectItem[]; nextCursor: string | null }> {
     const query = after
-      ? "query($owner:String!,$number:Int!,$after:String!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}"
-      : "query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}";
+      ? "query($owner:String!,$number:Int!,$after:String!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number title}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100,after:$after){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number title}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}"
+      : "query($owner:String!,$number:Int!){repositoryOwner(login:$owner){... on User { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number title}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} ... on Organization { projectV2(number:$number){items(first:100){pageInfo{hasNextPage endCursor} nodes{content{... on Issue{number title}} fieldValueByName(name:\"Status\"){... on ProjectV2ItemFieldSingleSelectValue{name optionId}}}}} }}";
     const variables: Record<string, unknown> = after
       ? { owner: this.options.owner, number: projectNumber, after }
       : { owner: this.options.owner, number: projectNumber };
@@ -211,6 +211,7 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
       if (node.content?.number === undefined) continue;
       items.push({
         issueNumber: node.content.number,
+        ...(node.content.title ? { title: node.content.title } : {}),
         status: node.fieldValueByName?.name ?? "",
         ...(node.fieldValueByName?.optionId ? { statusOptionId: node.fieldValueByName.optionId } : {}),
       });
