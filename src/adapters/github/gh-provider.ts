@@ -386,7 +386,13 @@ export class GhGitHubProvider implements GitHubReader, GitHubWriter {
   private async graphql<T>(query: string, variables: Record<string, unknown>): Promise<T> {
     const args = ["api", "graphql", "-f", `query=${query}`];
     for (const [name, value] of Object.entries(variables)) {
-      args.push("-F", `${name}=${value === null ? "null" : String(value)}`);
+      if (typeof value === "string") {
+        // Raw string fields must stay strings even when they look numeric (for example
+        // GitHub's digit-only "Done" status option ID); -F would coerce them to numbers.
+        args.push("-f", `${name}=${value}`);
+      } else {
+        args.push("-F", `${name}=${value === null ? "null" : typeof value === "object" ? JSON.stringify(value) : String(value)}`);
+      }
     }
     const payload = await this.json<{ data?: T; errors?: Array<{ message: string }> }>(args);
     if (payload.errors?.length) {
