@@ -12,6 +12,8 @@ export interface CliRuntime {
   env: NodeJS.ProcessEnv;
   stdout: (line: string) => void;
   stderr: (line: string) => void;
+  /** Input stream for long-lived stdio commands; defaults to process.stdin. */
+  stdin?: NodeJS.ReadableStream;
   fetch?: typeof fetch;
   /** Optional cancellation signal used by tests embedding long-lived CLI commands. */
   abortSignal?: AbortSignal;

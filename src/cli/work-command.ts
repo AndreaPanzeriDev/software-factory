@@ -185,7 +185,7 @@ export function nextAction(run: RunRecord, reviewDetail?: string, failure?: Adva
     case "awaiting_master_merge":
       return `Merge ${run.masterPrUrl ?? "the production pull request"} into ${run.baseBranch}, then continue: factory work --run ${run.id}`;
     case "waiting_input":
-      return `Answer the questions locally (factory answer --run ${run.id}, or in the Factory UI), then the worker resumes it. Or continue now: factory work --run ${run.id} --interactive`;
+      return `Answer the questions locally (factory answer --run ${run.id}, in the Factory UI, or through your agent's factory tools), then continue: factory work --run ${run.id}`;
     case "blocked":
     case "paused":
       return `Resolve the state and continue: factory work --run ${run.id}`;

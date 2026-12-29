@@ -1,15 +1,47 @@
 # Usage guide
 
-This guide walks through the day-to-day use of the factory: preparing work, running
-it through the human gates, approving, closing production, and recovering when
-something fails. Installation and configuration are in
-[installation.md](installation.md).
+This guide walks through the day-to-day use of the factory: talking to it from
+your coding agent (Claude Code, Codex or OpenCode), creating and taking tasks,
+answering its questions in the conversation, passing the human gates, closing
+production, and recovering when something fails. Installation and configuration
+are in [installation.md](installation.md).
 
-Throughout this guide `factory` means the compiled CLI entry point described in the
-installation guide. If you installed with **Option A (container)**, replace `factory`
-in every example below with `./software-factory/bin/factory` so commands run inside
-your project container (and run interactive `gh` or agent logins inside the container
-as described in the installation guide). All commands run from the root of the project
+## Talk to the factory from your agent (primary flow)
+
+One-time setup installs the project-local MCP integration and instructions:
+
+```sh
+factory onboard --agent claude_code            # or --agent codex / --agent opencode (comma-separated list allowed)
+# on an existing setup:
+factory agent install --agent claude_code,codex,opencode
+```
+
+The integration starts `factory mcp` as a local stdio server when you open the
+repository in that agent. In the conversation you use natural language; the
+agent calls the factory tools:
+
+- “Che task ci sono sulla board?” → `factory_list_tasks`
+- “Crea un task per esportare gli ordini in CSV” → `factory_create_task` (draft);
+  after you review and approve the draft → `factory_publish_task` creates the issue
+  in `Backlog`
+- “Prendi la issue #42 da Ready e procedi” → `factory_take_task`; the Core checks
+  the mapped `Ready` column, authorizes the task, starts the run and moves the card
+  to `In Progress`
+- When an agent needs a decision, `factory_wait`/`factory_get_status` returns the
+  question batch in `nextAction`; your agent shows the questions verbatim and sends
+  your replies with `factory_answer_questions`
+- At `preview` and `local_approval`, after you explicitly confirm, the agent calls
+  `factory_confirm_preview` or `factory_approve_local`; the production PR is still
+  merged by you on GitHub
+- After the panel closes, runs persist in SQLite: next time, asking your agent to
+  check or continue calls `factory_get_status`/`factory_resume_run`
+
+There is no background daemon or Ready-column polling: if the panel process closes
+the background job may stop, and the next session recovers interrupted attempts and
+continues from SQLite. The steps below also document the secondary CLI/UI channels
+and the underlying contracts; `factory` means the compiled CLI entry point. With
+**Option A (container)** use `./software-factory/bin/factory` instead, so commands run
+inside the project container. All commands run from the root of the project
 repository unless stated otherwise.
 
 ## How a run moves
@@ -55,7 +87,7 @@ your own column names:
 | Default column | Factory stage | Meaning |
 | --- | --- | --- |
 | `Backlog` | `backlog` | Tasks you create and refine. The factory never picks them up while they stay in the mapped backlog column. |
-| `Ready` | `ready` | Tasks the factory should pick up. Dragging a card here (or running `factory ready`) is the explicit human authorization. |
+| `Ready` | `ready` | Tasks ready to be taken. Nothing starts automatically: the agent (or you explicitly via CLI) must take one from this stage. |
 | `In Progress` | `in_progress` | Set automatically when the factory starts the run; the card stays here through preview and local approval. |
 | `Review` | `review` | Set automatically when the production pull request is opened for the end user. The temporary PR toward `test` does not move the card. A legacy `Pull Request` column is also recognized as this stage. |
 | `Done` | `done` | Set only after the end user merges the production pull request and the Core verifies the merge. |
@@ -67,22 +99,16 @@ deleted, and extra columns are left untouched. Because the mapping stores option
 a mapped column on GitHub later keeps working; if a mapped option is deleted or recreated,
 the factory stops with a clear error until `factory onboard` is rerun.
 
-Keep a worker loop running to make the board drive the factory:
-
-```sh
-factory worker --every 60
-```
-
-Each pass reads the cards in the mapped `ready` column, imports any missing issue (title,
-body and `- [ ]` acceptance checklist), starts the run and moves the card to the mapped
-`in_progress` column. An item in `ready` that cannot start (for example it lacks acceptance
-criteria) stays in `ready` with an explanatory comment; fix it and the next pass picks it
-up. A failed run stays in `in_progress` with a failure comment: move the card back to the
-mapped `ready` column to retry (or to the mapped backlog column to refine it). The worker
-also observes runs waiting for the production merge and moves merged cards to the mapped
-`done` column; it never merges a pull request itself. Without the loop, explicit `factory
-work` commands still update the card status, but a manual drag to `ready` is not observed
-until the next worker pass.
+**There is no automatic pickup from the board.** Cards in the mapped `ready` column
+are a pool of authorized-ready work, not a queue: nothing scans GitHub. To start one,
+tell your coding agent “take issue #42 from Ready” (it calls `factory_take_task`,
+which verifies the Ready column, imports the issue’s title/body/`- [ ]` acceptance
+checklist, starts the run and moves the card to `in_progress`), or use the explicit
+CLI override `factory work --issue 42 --authorize`. If an item lacks acceptance
+criteria the tool returns a clear error in the conversation and leaves the card in
+`ready`; fix the issue and ask again. `factory sync` (and `factory_get_status`) only
+observe merged production PRs and answers saved through secondary channels; they
+never pick tasks from Ready and post no bot comments.
 
 ### Existing Project, board or local configuration
 
@@ -100,13 +126,18 @@ in the installation guide for the full procedure. Key points:
   missing stages are created with the default names (`Backlog`, `Ready`, `In Progress`,
   `Review`, `Done`), editable at the prompt. The mapping is saved as GitHub option IDs in
   `.factory/project.json`, so any existing column name works and later renames keep working.
-- Stop the worker loop during migration: cards in whichever column you map to `ready`
-  become runnable immediately if a worker is running.
-- The worker queues only from the mapped `ready` column (not from old DB
-  `ready_authorized_at` alone), while `factory work --issue <n> --authorize` remains an
-  explicit override that can start a card directly.
+- There is no worker loop to stop during migration: cards only start when you explicitly
+  ask the agent to take one (or run `factory work --issue <n> --authorize`). Merely
+  mapping a column to `ready` never starts anything.
+- `factory_take_task`/`factory work --issue <n> --authorize` accept an issue only when
+  its board item is in the mapped `ready` column; move it there first if it is in
+  another stage.
 
 ## Prepare work
+
+The primary way is the conversation with your agent (`factory_create_task` /
+`factory_publish_task` / `factory_answer_questions`, described above). The CLI
+options below remain available for scripts and manual operation.
 
 ### Option A — existing GitHub issue with an acceptance checklist
 
@@ -160,7 +191,7 @@ factory intake approve --work-item <work-item-id>
 
 The issue is created on GitHub and placed in the column mapped to the `backlog` stage.
 When you are ready to have the factory work on it, move its card to the column mapped to
-`ready` on the board (with the worker loop active) or run:
+`ready` and ask your agent to take it, or use the CLI:
 
 ```sh
 factory ready --work-item <work-item-id>
@@ -169,8 +200,9 @@ factory ready --issue 42
 ```
 
 `factory ready` authorizes the item locally and moves its card to the mapped `ready`
-column. If you want to start a run immediately instead of waiting for the next worker
-pass, use `factory work --issue 42 --authorize`.
+column; it does not start a run by itself. To start a run directly from the CLI, use
+`factory work --issue 42 --authorize`. From the agent conversation, `factory_take_task`
+does both explicitly.
 
 ### Option C — plan a larger change into tickets
 
@@ -241,7 +273,8 @@ an optional recommended answer and optional short choices.
    `waiting_input`. The board card stays `In Progress`.
 3. You submit answers. The batch is closed atomically once (`open` → `submitted`); a
    duplicate submission is rejected instead of starting a second agent.
-4. A worker (or your open `--interactive` command) marks the batch `resumed`, moves
+4. The resuming agent (the MCP `factory_answer_questions` tool, your open
+   `--interactive` command, or `factory answer --run`) marks the batch `resumed`, moves
    the run back to its `resume_state` and starts a new agent attempt **in the same
    worktree** with the full Q&A history (`task.inputs.clarifications` and prompt
    section) plus the existing uncommitted files. Only the Core commits. Analysis asks
@@ -251,7 +284,16 @@ an optional recommended answer and optional short choices.
    `.factory/project.json`); reaching it stops the pass with a clear detail message
    instead of cycling forever.
 
-### Channel A — Factory UI on your PC (primary inbox)
+### Channel A — coding-agent conversation (primary inbox)
+
+Install the MCP integration with `factory agent install --agent claude_code,codex,opencode`
+(or `--agent` during `factory onboard`). The agent receives open batches in the
+`nextAction`/job result of `factory_wait`/`factory_get_status` after starting or
+resuming a run or draft. Show the questions, context, choices and recommended answer
+to the user; submit their exact answers with `factory_answer_questions`; the tool
+stores the batch and resumes the run or continues the same intake draft.
+
+### Channel B — Factory UI on your PC (optional inbox)
 
 ```sh
 factory ui serve --port 4317
@@ -265,24 +307,22 @@ factory ui serve --port 4317
 - The panel lists open batches with recommended answers and choices, gives each
   question an input box, checks for empty answers and sends them to
   `POST /api/runs/{id}/actions/answer`.
-- `factory ui serve` runs a **built-in worker loop by default** (in-process; disabled by
-  `--read-only` or `--no-worker`, pause set by `--worker-every <seconds>`). Submitting
-  answers in the browser **wakes the worker immediately**, so the agent resumes
-  without you opening a second terminal.
-- The HTTP server holds **no permanent `core.lock`**; worker passes take and release
-  the Core lock one pass at a time, so terminal commands (`factory status`, `work`,
-  `approve-local`, `answer`, etc.) can also run between passes.
-- `--read-only` disables both the worker and the answer endpoint: the panel is shown
-  read-only (`canAnswer: false` in `GET /api/questions`).
+- There is **no background worker loop**. Submitting answers in the browser stores the
+  batch as submitted; the next `factory_get_status` reports `resume_run` /
+  `factory_resume_run` (or run `factory sync` for a CLI resume).
+- The HTTP server holds **no permanent `core.lock`**, so terminal commands and agent
+  jobs can run alongside it.
+- `--read-only` disables the answer endpoint: the panel is shown read-only
+  (`canAnswer: false` in `GET /api/questions`).
 
-### Channel A — terminal commands
+### Channel C — terminal commands (secondary)
 
 ```sh
 factory questions                       # JSON inbox of open batches on this project (--all for all projects)
 factory answer --run <run-id>           # prompts for each question, saves and resumes the run now
 # non-interactive: one answer per question, positional or explicit questionId=value
 factory answer --run <run-id> --answer q1="Semicolon" --answer q2="Yes"
-# save answers for a worker to pick up later, without running them in this command:
+# save answers without running them in this command; resume with sync/agent later:
 factory answer --run <run-id> --answer q1="Semicolon" --save-only
 ```
 
@@ -290,7 +330,7 @@ For an **intake** batch (no run yet), use `factory answer --request <batch-id>`;
 JSON `next` prints the exact `factory intake draft --work-item <id>` command that
 continues the draft with all previous answers.
 
-### Channel B — inline terminal prompt (`--interactive`)
+### Channel D — inline terminal prompt (`--interactive`)
 
 When you launch or continue a run yourself in an interactive terminal, add
 `--interactive`:
@@ -413,37 +453,28 @@ the merge commit is reachable from `origin/<production>`, records the approval a
 moves the run and board card to `done` / the column mapped to `done` (default `Done`).
 If someone else pushed to production, the fetch and ancestry check still apply.
 
-## Running without supervision (`worker`)
+## Sync pass (no scheduler, no daemon)
 
-One scheduling pass:
-
-```sh
-factory worker
-```
-
-It reads the GitHub Project cards in the column mapped to `ready`, imports and authorizes
-their issues (up to `execution.max_concurrent_runs` new runs per pass), drives each until
-its next human gate or failure, and moves the card to the mapped `in_progress` column as
-soon as the run starts. It also completes runs whose production pull request was merged,
-verifying the merge on the production branch and moving those cards to the mapped `done`
-column. Every outcome is posted as an idempotent status comment on the GitHub issue. It
-never approves local work and never merges a pull request.
-
-Repeat passes with a pause:
+`factory sync` only reconciles already-authorized work:
 
 ```sh
-factory worker --every 60
+factory sync
 ```
 
-Stop it with Ctrl+C between passes. The pass holds the Core lock while running, so do
-not start another factory command simultaneously.
+It observes runs at `awaiting_master_merge`: when a human merged the production pull
+request, it verifies the merge on the production branch and moves the card to the
+mapped `done` column. It also resumes runs whose answers were saved through a
+secondary channel (`--save-only` or the UI). It **never scans Ready**, never starts a
+task and posts no comments; `--every 60` repeats passes with a pause. The MCP
+control plane does the same reconciliation automatically on `factory_get_status` and
+via `factory_resume_run`; there is no system daemon.
 
-If a crash, closed terminal or container restart interrupted a pass, nothing needs manual
-database repair: the next command that acquires `core.lock` marks leftover `running` or
-`queued` attempts as `failed` (`interrupted_process_exit`) and clears the run's active
-attempt before continuing. An attempt that could not start is discarded instead of
-leaving a queued row behind. Retry `factory work --run <run-id>` (or the next worker pass)
-to resume.
+If a crash, closed terminal, closed agent panel or container restart interrupted a
+pass, nothing needs manual database repair: the next command or MCP job that acquires
+`core.lock` marks leftover `running` or `queued` attempts as `failed`
+(`interrupted_process_exit`) and clears the run's active attempt before continuing.
+An attempt that could not start is discarded instead of leaving a queued row behind.
+Retry `factory work --run <run-id>`, `factory_resume_run` or use `factory sync`.
 
 ## Recovering remote operations
 
@@ -514,11 +545,11 @@ generated, `ui serve` serves a built-in page with the Core `<factory-questions-p
 When a generated theme exists, the panel is injected into its HTML if the theme did
 not already include the tag, so the inbox cannot disappear because of a theme.
 
-`ui serve` runs its built-in worker loop by default (woken immediately when an answer
-arrives); pass `--no-worker` to only serve HTTP, or `--read-only` to disable both run
-actions and the worker. The HTTP server does not hold `core.lock` for its lifetime:
-each worker pass acquires and releases the lock separately. The dashboard is optional
-and per-user and is never committed. The API is loopback-only and exposes:
+The UI server has no built-in worker loop: submitting an answer stores it as submitted
+and the next status/resume call (agent `factory_resume_run`, `factory sync`, or CLI)
+continues the run. Pass `--read-only` to disable run actions. The HTTP server does
+not hold `core.lock` for its lifetime. The dashboard is optional and per-user and is
+never committed. The API is loopback-only and exposes:
 
 - `GET /api/health`, `/api/projects`, `/api/runs`, `/api/runs/{id}`, `/api/stats`;
 - `GET /api/questions` — open question batches and `canAnswer` (`true` unless read-only);
@@ -640,9 +671,9 @@ details. This is not the same as `factory prune`.
   honest capabilities. See the README section “Providers and routing”.
 - **Keychain credentials are not read yet.** Use environment-variable credentials
   (`type: "env"`).
-- **No system daemon.** `worker` is a command you run or loop with `--every`; it is not
-  a background OS service. A non-read-only `factory ui serve` runs the same worker
-  loop in-process while it stays open (disable with `--no-worker`), and acquires the
-  Core lock per pass.
+- **No system daemon and no board scheduler.** The MCP process runs background jobs
+  only while your coding-agent session is open; closing it may stop a run mid-lane,
+  and the next session recovers from SQLite. `factory sync`/UI have no worker loop and
+  nothing scans Ready automatically.
 - **Disposable test repositories.** Treat this as a personal preview of the factory,
   not a production release system.

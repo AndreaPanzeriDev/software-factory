@@ -13,6 +13,7 @@ export * from "./documentation/index.js";
 export * from "./environments/index.js";
 export * from "./evals/index.js";
 export * from "./intake/index.js";
+export * from "./mcp/index.js";
 export * from "./integrations/sentry/index.js";
 export * from "./persistence/index.js";
 export * from "./planning/index.js";

@@ -4,7 +4,7 @@ Personal, provider-independent software factory with a deterministic TypeScript 
 
 The current milestone is **M5 — release, recovery and hardening**. It is intended for disposable test repositories, not for production use.
 
-- **[End-user guide](docs/user/usage.md)** — how to run work through the human gates, recover remote operations, use the worker and the dashboard.
+- **[End-user guide](docs/user/usage.md)** — how to drive the factory conversationally from Claude Code, Codex or OpenCode, answer its questions, pass the human gates, recover remote operations and use the optional dashboard.
 - **[Installation guide](docs/user/installation.md)** — guided container setup (Docker/Podman), prerequisites, manual build, project setup and provider profiles.
 - The rest of this file is the technical overview and reference.
 
@@ -97,13 +97,15 @@ Both checks report a structured result instead of crashing: a live failure carri
 
 ## CLI
 
-After building, invoke `node dist/cli/main.js <command>` (or the installed `factory` binary):
+After building, invoke `node dist/cli/main.js <command>` (or the installed `factory` binary). Onboard with `--agent` once, then use the factory through your coding agent's tools; the CLI remains for setup, diagnostics, scripting and recovery:
 
 ```text
 doctor
-onboard [--yes] [--provider <opencode|claude_code|codex|openrouter>] [--model <model>] [--github-project <number>] [--status-backlog <column>] [--status-ready <column>] [--status-in-progress <column>] [--status-review <column>] [--status-done <column>] [--verify <command>...] [--dry-run]
+onboard [--yes] [--provider <opencode|claude_code|codex|openrouter>] [--agent <claude_code,codex,opencode>] [--model <model>] [--github-project <number>] [--status-backlog <column>] [--status-ready <column>] [--status-in-progress <column>] [--status-review <column>] [--status-done <column>] [--verify <command>...] [--dry-run]
+agent install --agent <claude_code,codex,opencode>
+mcp                                     # local stdio MCP server used by the agent clients
 init --id <id> --name <name> --repository <owner/name> --github-project <number>
-setup --id <id> --name <name> --repository <owner/name> --github-project <number> [--verify <command>...]
+setup --id <id> --name <name> --repository <owner/name> --github-project <number> [--agent <clients>] [--verify <command>...]
 setup --show
 providers [--check]
 projects
@@ -121,7 +123,7 @@ work --issue <number> [--title <title>] [--body <body>] [--accept <criterion>...
 work --run <run-id> [--confirm-preview] [--interactive] [--actor <actor-id>] [--max-steps <number>]
 questions [--all]
 answer (--run <run-id> | --request <id>) [--answer <questionId=value>...] [--actor <id>] [--save-only]
-worker [--every <seconds>]
+sync [--every <seconds>]              # reconcile submitted answers and merged production PRs only
 remote-ops list [--run <run-id>]
 remote-ops reconcile [--run <run-id>] [--key <idempotencyKey>]
 remote-ops retry --key <idempotencyKey>
@@ -134,14 +136,33 @@ prune [--run <run-id>]
 docs bootstrap [--url <preview-url>] [--max-rounds <number>]
 ui generate --theme <theme> [--title <title>] [--root <dir>]
 ui validate [--root <dir>]
-ui serve [--root <dir>] [--port <number>] [--read-only] [--no-worker] [--worker-every <seconds>]
+ui serve [--root <dir>] [--port <number>] [--read-only]
 sentry connect [--organization <slug>] [--project <slug>] [--token-env <name>]
 sentry issues [--limit <number>] [--query <sentry-query>]
 ```
 
-`start` initializes the local Core and migrations; `worker` runs board-driven scheduling passes (`--every` repeats them) rather than a daemon. The `run` command is the deprecated M1 stub with deterministic stub skills; `work` is the command that drives a real run.
+`start` initializes the local Core and migrations; `sync` only reconciles answers submitted through secondary channels and observes production PRs merged by a human — it never picks tasks from Ready (there is no daemon and no scheduler queue). `mcp` serves the agent tools over stdio; `factory agent install` wires it into the selected coding agents. The `run` command is the deprecated M1 stub with deterministic stub skills; `work` is the CLI path that drives a real run directly.
 
-The factory uses five logical board stages — `backlog`, `ready`, `in_progress`, `review`, `done` — whose default column names are `Backlog`, `Ready`, `In Progress`, `Review`, `Done`. Onboarding adapts to the user's existing GitHub Project: it asks which existing `Status` column maps to each stage, never renames/deletes/reorders existing options, and asks to create any missing column with the default name (editable by the user). The mapping is stored in `.factory/project.json` as `project.github_project.status_columns` with GitHub **option IDs**, so later column renames keep working. `--yes` uses explicit `--status-*` flags when given, otherwise matches canonical/legacy names and creates missing defaults. Dragging a card to the mapped `ready` column is the explicit human authorization for `worker`; a card moves to `in_progress` when the run starts, `review` when the production PR is opened, and `done` only after the verified production merge. The temporary test-branch PR does not move the card. For an already existing Project or repository setup, see [Existing project, existing board or existing local config](docs/user/installation.md#existing-project-board-or-repository-configuration): pass `--github-project <n>` to `onboard` (`setup` alone does not inspect or map board columns).
+The factory uses five logical board stages — `backlog`, `ready`, `in_progress`, `review`, `done` — whose default column names are `Backlog`, `Ready`, `In Progress`, `Review`, `Done`. Onboarding adapts to the user's existing GitHub Project: it asks which existing `Status` column maps to each stage, never renames/deletes/reorders existing options, and asks to create any missing column with the default name (editable by the user). The mapping is stored in `.factory/project.json` as `project.github_project.status_columns` with GitHub **option IDs**, so later column renames keep working. `--yes` uses explicit `--status-*` flags when given, otherwise matches canonical/legacy names and creates missing defaults. `Ready` is the staging column from which the user's coding agent can explicitly take a task (`factory_take_task` from the conversation, or `factory work --issue <n> --authorize` from the CLI). Nothing starts automatically when a card enters `Ready`; a card moves to `in_progress` when the run starts, `review` when the production PR is opened, and `done` only after the verified production merge. The temporary test-branch PR does not move the card. For an already existing Project or repository setup, see [Existing project, existing board or existing local configuration](docs/user/installation.md#existing-project-board-or-repository-configuration): pass `--github-project <n>` to `onboard` (`setup` alone does not inspect or map board columns).
+
+## Agent-first workflow (MCP)
+
+The primary day-to-day interface is the coding agent the user already runs in the repository (Claude Code, Codex or OpenCode). Setup installs a project-local MCP configuration and instructions:
+
+```sh
+factory agent install --agent claude_code,codex,opencode
+# or during onboarding:
+factory onboard --github-project 12 --agent claude_code
+```
+
+The `factory mcp` process is a local stdio server started by the agent. It exposes `factory_list_tasks`, `factory_get_status`, `factory_wait`, `factory_list_questions`, `factory_create_task`, `factory_publish_task`, `factory_take_task`, `factory_answer_questions`, `factory_confirm_preview`, `factory_approve_local` and `factory_resume_run`. Long lanes run as in-process background jobs; `factory_wait` long-polls until the next question, gate, failure or completion. There is no daemon: if the user closes the coding agent the process may die, while run state remains in SQLite and `factory_resume_run`/`factory_get_status` recover on the next session.
+
+- **Taking work is explicit.** The user says “take issue #42 from Ready”; the agent calls `factory_take_task`. The Core checks the mapped Ready column, records the authorization, starts the run and moves the card to In Progress. No Ready-column scan exists.
+- **Questions go to the conversation.** Analysis/build/intake question batches are returned in `nextAction`/`job.result` and shown by the user's agent verbatim; `factory_answer_questions` stores the user's answers and resumes the same run/draft.
+- **Gates are explicit tools.** `factory_confirm_preview` and `factory_approve_local` are exposed after the user confirms in chat; the production pull request is still merged manually on GitHub.
+- **No bot-comment noise.** Card statuses mirror the run; the agent receives errors and next actions directly. `questions.github_mirror` remains opt-in.
+
+CLI commands and the optional web UI remain available for administration, scripting and recovery, but are no longer required for daily interaction.
 
 The default personal state directory is `~/.factory` (`%APPDATA%/Factory` on Windows). Tests always override it with an isolated temporary directory.
 
@@ -166,7 +187,7 @@ factory work --run run-42-…            # continue after a gate
 - When the production pull request is merged by a human, `work` observes it — the pull request is confirmed merged, production is fetched and the merge commit must be reachable from it — and only then records the approval and closes the run. It never merges.
 - Providers come from the profiles in `.factory/local.json` and the role assignments in `.factory/project.json`; independence and capability gates are enforced, and a missing profile fails with `provider_profile_not_found`.
 - Retryable failures (for example `provider_rate_limited`) are retried within `execution.max_attempts_per_role` with a bounded backoff; a non-retryable failure fails immediately, and an exhausted budget reports the last failure.
-- An interrupted Core process (crash, closed terminal or restarted container) leaves no permanent block: when the next command takes `core.lock`, attempts still `running` or `queued` are marked `failed` (`interrupted_process_exit`) and `runs.active_attempt_id` is cleared, so `work --run` or the next worker pass resumes. An attempt whose start is refused is discarded instead of leaving a queued row.
+- An interrupted Core process (crash, closed terminal, closed agent panel or restarted container) leaves no permanent block: when the next command or MCP job takes `core.lock`, attempts still `running` or `queued` are marked `failed` (`interrupted_process_exit`) and `runs.active_attempt_id` is cleared, so `work --run`, `factory_resume_run` from the agent, or the next sync pass resumes. An attempt whose start is refused is discarded instead of leaving a queued row.
 - The production documentation gate uses the approved review evidence recorded by the documentation lane at the run HEAD (`evidence-docs-review-<run>-<head>`), falling back to the file-presence gate only when no review evidence exists.
 - The output carries `routes` (role, profile, provider, model), `steps`, `next` and, on failure, `failure` with its code and details. The exit code is `1` when the run stops as `failed` and `0` for human gates and waiting states, so a script can tell a failure from a pause.
 
@@ -182,18 +203,21 @@ Every mutation on GitHub is recorded in `remote_operations` and is never retried
 
 Questions asked by analysis, build or pre-run intake are answered **on your machine** by default; GitHub is never required. A run that asks questions during a run goes to `waiting_input` (keeping its board card in `In Progress`) and persists its question batch in SQLite (`input_requests`, migration 4). While parked, nothing is held in memory. On resume, the Core starts a new attempt in the **same worktree** with the analysis brief, every answered clarification round (`task.inputs.clarifications` and prompt context) and the existing uncommitted files, never letting the agent commit.
 
-Three local channels share the same batch ledger and can only close a batch once:
+Three channels share the same batch ledger and can only close a batch once:
 
-1. **Factory UI (`factory ui serve`) — the primary inbox on your PC:**
+1. **Coding-agent conversation (`factory_answer_questions`) — the primary inbox:**
+   - When the user's agent calls `factory_wait`/`factory_get_status`/`factory_resume_run`, an open or submitted batch is returned in the structured `nextAction` (and job result) with role, context, questions, options and recommended answers.
+   - The agent shows the questions verbatim to the user, never invents answers, and calls `factory_answer_questions`; the tool stores the answers and starts/resumes the run in the same worktree. Pre-run intake questions follow the same flow and continue the same draft.
+2. **Factory UI (`factory ui serve`) — optional local inbox:**
    - Serves `<factory-questions-panel>`, a **Core-owned Web Component** hosted at `/ui/core/questions.js` and injected into any dashboard page (even a custom theme that forgot it). If no `.factory/ui` was generated yet, `ui serve` serves a built-in minimal page containing the panel instead of failing.
    - The panel shows an inbox of open batches, question context, recommended answers, clickable suggested options, a text input per question, validation and error states; submitted batches are consumed once (`409` on double-submit).
-   - By default `ui serve` also runs a **built-in worker loop** (in-process, disabled by `--read-only` or `--no-worker`; pause configurable with `--worker-every <seconds>`, default 30). Submitting answers through the UI **wakes that worker immediately**, so the agent resumes without a second terminal. Each worker pass acquires and releases `core.lock` only for the pass; the HTTP server itself holds no permanent Core lock (and `--read-only` never runs a worker).
-2. **CLI from your PC (`A` queue mode):**
+   - There is **no built-in worker loop** and no automatic run pickup. Submitting answers through the UI stores the batch as submitted; the next `factory_get_status` reports `resume_run` / `factory_resume_run` (or a CLI agent can run `factory sync`). The HTTP server holds no permanent Core lock.
+3. **CLI from your PC (secondary):**
    - `factory questions [--all]` lists all currently open batches.
-   - `factory answer --run <id>` shows the batch in the terminal, collects answers and immediately resumes the run. `--answer q1="..." --answer q2="..."` answers non-interactively; `--save-only` only stores the answers so a worker resumes later. Use `--request <batch-id>` for batches from pre-run `factory intake` (their `next` output gives the `factory intake draft --work-item <id>` continuation command, which passes all answered rounds to the next intake attempt).
-3. **Interactive terminal (`B` inline mode):** `factory work ... --interactive` or `factory work --run <id> --interactive` stays open and prompts for answers right in the terminal whenever a batch arrives. If you abort with Ctrl+C, unanswered batches stay saved in SQLite and appear in the UI / `factory questions`.
+   - `factory answer --run <id>` shows the batch in the terminal, collects answers and immediately resumes the run. `--answer q1="..." --answer q2="..."` answers non-interactively; `--save-only` only stores the answers for a later sync/agent resume. Use `--request <batch-id>` for batches from pre-run `factory intake` (the `next` output gives the continuation command).
+   - `factory work ... --interactive` remains available for inline terminal prompts. If you abort with Ctrl+C, unanswered batches stay saved in SQLite.
 
-**GitHub mirror (opt-in):** in `.factory/project.json` set `"questions": { "github_mirror": true }` (default `false`). When enabled, the factory posts an idempotent issue comment listing the open questions and explicitly asking the user to answer locally via UI or `factory answer --run`. The board card stays in `In Progress`. The clarification round limit defaults to 12 and can be set with `execution.max_question_rounds` in `.factory/project.json`.
+**GitHub mirror (opt-in):** in `.factory/project.json` set `"questions": { "github_mirror": true }` (default `false`). When enabled, the factory posts an idempotent issue comment listing the open questions and explicitly asking the user to answer locally via the agent, UI or CLI. The board card stays in `In Progress`. The clarification round limit defaults to 12 and can be set with `execution.max_question_rounds` in `.factory/project.json`.
 
 ## Pre-run roles and scheduling
 
@@ -204,7 +228,7 @@ The pre-run roles are available as commands, each routing its role like `work`:
 - `factory research` answers a documentation question and requires every cited source to be recorded;
 - `factory ready` (or `work --authorize`) is the explicit human authorization that makes a work item Ready; `factory ready` also moves the card to the mapped `ready` column when the issue exists.
 
-`factory worker` is one scheduling pass driven by the board: it reads the GitHub Project items in the mapped `ready` column, imports missing work items from their issues, starts each run (up to `execution.max_concurrent_runs`) and immediately moves the card to the mapped `in_progress` column. It also observes runs waiting at `awaiting_master_merge`: when a human merged the production PR, it verifies the merge and moves the card to the mapped `done` column. Every outcome is **mirrored as an idempotent comment on the GitHub issue**. Cards outside the mapped stages are ignored, and a run that fails stays in `in_progress` with a comment so a human can move the card back to `ready` to retry. `--every <seconds>` repeats passes with a pause.
+`factory sync` only reconciles already-authorized work: it observes runs waiting at `awaiting_master_merge`, verifies a human merge on the production branch and moves the card to the mapped `done` column, and resumes runs whose answers were submitted through a secondary channel with `--save-only`/UI. It **never scans `Ready`**, never starts a task and posts no comments; `--every <seconds>` repeats passes with a pause (still not a daemon). Start a task explicitly with `factory_take_task` from the agent or `factory work --issue <n> --authorize` from the CLI. A failed run stays where it stopped; use `factory_resume_run`/`factory work --run` after resolving the failure.
 
 `factory prune [--run <id>]` removes feature worktrees and role scratch directories of terminal runs (`done`, `cancelled`, `failed`); active runs and non-terminal worktrees are refused and never touched.
 
@@ -253,7 +277,7 @@ Intake, planning and research run **before** any run exists, so they use project
 
 - a draft becomes a GitHub issue only after explicit approval, through an idempotent remote operation;
 - published tickets go to the mapped `backlog` column in dependency order and are never authorized as ready;
-- `ready_authorized_at` is set only by an explicit human authorization (running `factory ready`, `work --authorize`, or moving the card to `Ready` for the worker);
+- `ready_authorized_at` is set only by an explicit human authorization (`factory_take_task` from the coding agent, `factory ready`, or `work --authorize`); a board card in `Ready` alone does not start anything;
 - `runPreflight` is deterministic and blocks a run when the issue, acceptance criteria, authorization, blockers, active-run or verification configuration is missing.
 
 ## Build role
@@ -403,7 +427,7 @@ The UI is optional and per-user. `/factory-ui` (internal skill `skills/factory-u
 
 - `factory ui generate --theme <theme>` runs the routed `ui` role with the internal skill, validates the result against the guard and reports the files and endpoints used;
 - `factory ui validate` refuses a dashboard that references the network, uses inline handlers or `eval`, ships an unsupported file type, exceeds the size limit or calls an endpoint outside the Core API;
-- `factory ui serve` serves the Core API and the validated dashboard on loopback — or a built-in fallback page with the questions inbox if no dashboard exists — with the run actions and a built-in worker loop unless `--read-only` is passed (`--no-worker` disables only the worker);
+- `factory ui serve` serves the Core API and the validated dashboard on loopback — or a built-in fallback page with the questions inbox if no dashboard exists — with optional run actions unless `--read-only` is passed; there is no background worker or automatic task pickup;
 - the theme is presentation only: it changes no data, no endpoint and no state; `<factory-questions-panel>` is Core-owned and injected even into custom themes.
 
 ## Sentry integration (M4)

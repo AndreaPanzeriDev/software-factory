@@ -4,7 +4,7 @@ import { Command } from "commander";
 import { FactoryError } from "../errors/factory-error.js";
 import { DEFAULT_PROJECT_CONFIG } from "../config/defaults.js";
 import { resolveProjectConfiguration } from "../config/load.js";
-import { inspectDocumentation, runOnboard, writeProjectConfiguration } from "../setup/index.js";
+import { inspectDocumentation, installAgentIntegrations, inspectAgentIntegrations, parseAgentClients, runOnboard, writeProjectConfiguration } from "../setup/index.js";
 import type { OnboardOptions } from "../setup/index.js";
 import type { ProviderKind } from "../setup/provider-bootstrap.js";
 import { ProjectService } from "../projects/index.js";
@@ -20,7 +20,7 @@ import { GitRepository } from "../git/git-repository.js";
 import { executeUiServe } from "./ui-serve-command.js";
 import { executeRun, approveLocal } from "./run-command.js";
 import { executeWork } from "./work-command.js";
-import { executeWorkerPass, type WorkerPassResult } from "./worker-command.js";
+import { executeSyncPass, type WorkerPassResult } from "./worker-command.js";
 import { executePrune } from "./prune-command.js";
 import {
   executeIntakeApprove,
@@ -33,6 +33,7 @@ import {
 } from "./pre-run-commands.js";
 import { loadConfig, openCliContext, projectRoot, type CliContext, type CliRuntime } from "./runtime.js";
 import { executeAnswer, executeQuestionsList } from "./answer-command.js";
+import { runMcpServer } from "../mcp/index.js";
 
 export async function runCli(args: string[], runtime: CliRuntime): Promise<number> {
   let commandExitCode = 0;
@@ -42,6 +43,12 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .description("Personal software factory: deterministic core, versioned skills, human-gated release")
     .version("0.1.0")
     .exitOverride();
+
+  program.command("mcp")
+    .description("Serve the local Software Factory MCP tools over stdio for Claude Code, Codex and OpenCode")
+    .action(async () => {
+      await runMcpServer(runtime);
+    });
 
   program.command("doctor")
     .description("Validate the local factory configuration and database")
@@ -63,6 +70,10 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
           warnings.push("Documentation is incomplete: run `factory docs bootstrap` or add both manuals");
         }
         if (documentation.featureMap === "invalid") warnings.push("The feature map does not satisfy its schema");
+        const agents = await inspectAgentIntegrations(projectRoot(runtime));
+        if (!agents.some((entry) => entry.configured)) {
+          warnings.push("No agent MCP integration is configured: run `factory agent install --agent claude_code,codex,opencode`");
+        }
         runtime.stdout(JSON.stringify({
           status: "healthy",
           checks: [
@@ -70,6 +81,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
             { id: "database", status: "passed", path: context.paths.database },
           ],
           documentation,
+          agentIntegrations: agents,
           warnings,
         }));
       });
@@ -155,14 +167,17 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .option("--preview-command <arg...>", "Command for existing_command/storybook preview")
     .option("--no-commit", "Do not commit and push .factory/project.json and .gitignore")
     .option("--skip-provider-check", "Skip post-configuration provider health checks")
+    .option("--agent <clients>", "Install the factory MCP integration for agents: claude_code, codex, opencode (comma-separated)")
     .option("--dry-run", "Detect and report the plan without mutating files, containers or GitHub")
     .action(async (options) => {
+      const agents = parseAgentClients(options.agent as string | undefined);
       const onboardOptions: OnboardOptions = {
         projectRoot: projectRoot(runtime),
         yes: Boolean(options.yes),
         dryRun: Boolean(options.dryRun),
         test: options.test as string,
         provider: options.provider as ProviderKind,
+        ...(agents.length > 0 ? { agents } : {}),
         ...(options.id ? { id: options.id as string } : {}),
         ...(options.name ? { name: options.name as string } : {}),
         ...(options.repository ? { repository: options.repository as string } : {}),
@@ -239,6 +254,7 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     .option("--preview-down <arg...>", "kubectl arguments that remove the preview")
     .option("--docs-language <language>", "Documentation language", "en")
     .option("--verify <command...>", "Verification command")
+    .option("--agent <clients>", "Install the factory MCP integration for agents: claude_code, codex, opencode (comma-separated)")
     .option("--show", "Print the current configuration without writing")
     .action(async (options) => {
       if (options.show) {
@@ -285,6 +301,14 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
         verification: (options.verify ?? []).map((command: string) => ({ command })),
       });
       const sentry = await autoConnectSentry(runtime);
+      const agentClients = parseAgentClients(options.agent as string | undefined);
+      const integrations = agentClients.length > 0
+        ? await installAgentIntegrations({
+            projectRoot: projectRoot(runtime),
+            clients: agentClients,
+            env: runtime.env,
+          })
+        : undefined;
       let configHash = result.configHash;
       await withContext(runtime, async (context) => {
         const loaded = await loadConfig(runtime);
@@ -307,7 +331,28 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
         ...(result.backup ? { backup: result.backup } : {}),
         configHash,
         ...(sentry ? { sentry } : {}),
+        ...(integrations ? { integrations } : {}),
       }));
+    });
+
+  const agent = program.command("agent").description("Install the factory MCP integration into coding agents");
+  agent.command("install")
+    .description("Write project-local MCP config and instructions for Claude Code, Codex or OpenCode")
+    .option("--agent <clients>", "claude_code, codex, opencode (comma-separated)")
+    .action(async (options) => {
+      const clients = parseAgentClients(options.agent as string | undefined);
+      if (clients.length === 0) {
+        throw new FactoryError({
+          code: "agent_client_missing",
+          message: "agent install needs --agent claude_code,codex,opencode",
+        });
+      }
+      const result = await installAgentIntegrations({
+        projectRoot: projectRoot(runtime),
+        clients,
+        env: runtime.env,
+      });
+      runtime.stdout(JSON.stringify(result));
     });
 
   const docs = program.command("docs").description("Documentation operations");
@@ -473,30 +518,24 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
     });
 
   ui.command("serve")
-    .description("Serve the Core API, guaranteed question panel and dashboard on localhost")
+    .description("Serve the optional Core API and question panel on localhost (no background worker)")
     .option("--root <dir>", "Dashboard directory", ".factory/ui")
     .option("--port <number>", "Port on 127.0.0.1", Number, 4317)
-    .option("--read-only", "Do not expose run actions or run the built-in worker")
-    .option("--no-worker", "Disable the built-in worker loop")
-    .option("--worker-every <seconds>", "Pause between built-in worker passes", Number, 30)
+    .option("--read-only", "Do not expose run actions")
     .action(async (options) => {
-      // The HTTP context holds no Core lock; the built-in worker acquires it per pass.
       const context = await openCliContext(runtime, { lock: false });
       try {
         await executeUiServe(runtime, context, {
           root: resolve(projectRoot(runtime), options.root),
           port: options.port as number,
           readOnly: Boolean(options.readOnly),
-          worker: options.worker !== false,
-          workerEvery: Number(options.workerEvery),
           ...(runtime.abortSignal ? { signal: runtime.abortSignal } : {}),
         }, {
-          onStarted: ({ url, workerEnabled, dashboardFiles, endpoints }) => {
+          onStarted: ({ url, dashboardFiles, endpoints }) => {
             runtime.stdout(JSON.stringify({
               url,
-              dashboard: workerEnabled || endpoints.length > 0 || dashboardFiles > 0 ? { files: dashboardFiles, endpoints } : null,
+              dashboard: endpoints.length > 0 || dashboardFiles > 0 ? { files: dashboardFiles, endpoints } : null,
               actions: options.readOnly ? [] : ["approve-local", "answer", "pause", "resume"],
-              worker: { enabled: workerEnabled, everySeconds: Math.max(1, Number(options.workerEvery)) },
             }));
           },
         });
@@ -864,14 +903,14 @@ export async function runCli(args: string[], runtime: CliRuntime): Promise<numbe
       });
     });
 
-  program.command("worker")
-    .description("Pick Ready cards into In Progress, observe merged production PRs into Done; comments on GitHub")
-    .option("--every <seconds>", "Keep running passes with this pause (default: one pass)", Number)
+  program.command("sync")
+    .description("Reconcile submitted answers and merged production pull requests; never starts tasks from Ready")
+    .option("--every <seconds>", "Keep reconciling passes with this pause (default: one pass)", Number)
     .action(async (options) => {
       const pass = async (): Promise<WorkerPassResult> => {
         let output: WorkerPassResult | undefined;
         await withContext(runtime, async (context) => {
-          output = await executeWorkerPass(context);
+          output = await executeSyncPass(context);
         });
         return output!;
       };

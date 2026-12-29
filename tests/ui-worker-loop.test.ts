@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { StubGitHubProvider } from "../src/adapters/github/stub-github-provider.js";
 import { openCliContext, type CliRuntime } from "../src/cli/runtime.js";
 import { executeUiServe } from "../src/cli/ui-serve-command.js";
-import { executeWorkerPass, type WorkerDependencies } from "../src/cli/worker-command.js";
+import { executeSyncPass, type WorkerDependencies } from "../src/cli/worker-command.js";
+import { executeWork } from "../src/cli/work-command.js";
 import { createEnvironment, type ProcessLauncher, type StartedProcess } from "../src/environments/index.js";
 import { conformingBehaviours } from "../src/evals/index.js";
 import { writeProjectConfiguration } from "../src/setup/index.js";
@@ -25,8 +26,8 @@ async function sleep(ms: number): Promise<void> {
   await new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 }
 
-describe("Factory UI with its built-in worker", () => {
-  it("picks a Ready card, shows analysis questions on the local API and resumes the run when answered in the browser", async () => {
+describe("Factory UI without a background worker", () => {
+  it("shows questions, saves answers as submitted and waits for an explicit resume/sync", async () => {
     const workspace = await createTestWorkspace();
     const repositoryPath = await createTestRepository(workspace);
     await writeProjectConfiguration(repositoryPath, {
@@ -100,69 +101,68 @@ describe("Factory UI with its built-in worker", () => {
       stdout: () => undefined,
       stderr: () => undefined,
     };
+
+    let runId = "";
+    {
+      const context = await openCliContext(runtime);
+      try {
+        const started = await executeWork(context, { issue: issue.number, authorize: true }, dependencies);
+        expect(started).toMatchObject({ state: "waiting_input", stop: "input_required" });
+        runId = started.runId;
+      } finally {
+        context.database.close();
+        await context.release();
+      }
+    }
+
     const httpContext = await openCliContext(runtime, { lock: false });
     const abort = new AbortController();
     let serverUrl = "";
     let serverError: unknown;
     const serverDone = executeUiServe(runtime, httpContext, {
       port: 0,
-      worker: true,
-      workerEvery: 30, // Long interval: resumption must be woken by the answer, not the timer.
       signal: abort.signal,
     }, {
       onStarted: ({ url }) => { serverUrl = url; },
-      workerPass: async () => {
-        // Exactly what the default loop does, but with the test's offline providers/GitHub stub.
-        const workerContext = await openCliContext(runtime, { lock: true });
-        try {
-          await executeWorkerPass(workerContext, dependencies);
-        } finally {
-          workerContext.database.close();
-          await workerContext.release();
-        }
-      },
     }).catch((error: unknown) => { serverError = error; });
 
     try {
       while (!serverUrl && !serverError) await sleep(10);
       if (serverError) throw serverError;
 
-      let question: { id: string; runId: string; questions: Array<{ id: string }> } | undefined;
-      const deadline = Date.now() + 20_000;
-      while (!question && !serverError && Date.now() < deadline) {
-        if (serverError) break;
-        const inbox = await (await fetch(`${serverUrl}/api/questions`)).json() as { questions: typeof question[] };
-        question = inbox.questions[0];
-        if (!question) await sleep(50);
-      }
-      if (serverError) throw serverError;
+      const inbox = await (await fetch(`${serverUrl}/api/questions`)).json() as {
+        questions: Array<{ id: string; questions: Array<{ id: string }> }>;
+      };
+      const question = inbox.questions[0]!;
       expect(question).toBeDefined();
-      expect(analysisCalls).toBe(1);
-      expect((await github.getProjectItems(1))[0]?.status).toBe("In Progress");
 
-      // Submit answers as the browser widget does, with workerEvery=30s still sleeping.
-      const response = await fetch(`${serverUrl}/api/runs/${question!.runId}/actions/answer`, {
+      const response = await fetch(`${serverUrl}/api/runs/${runId}/actions/answer`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          requestId: question!.id,
-          answers: [{ questionId: question!.questions[0]!.id, answer: "Yes, write 42" }],
+          requestId: question.id,
+          answers: [{ questionId: question.questions[0]!.id, answer: "Yes, write 42" }],
           actorId: "browser",
         }),
       });
       expect(response.status).toBe(200);
 
-      let finalState = "";
-      while (Date.now() < deadline) {
-        const detail = await (await fetch(`${serverUrl}/api/runs/${question!.runId}`)).json() as { run: { state: string } };
-        finalState = detail.run.state;
-        if (finalState === "local_approval") break;
-        await sleep(50);
-      }
-      expect(finalState).toBe("local_approval");
-      expect(analysisCalls).toBe(2);
+      // No worker loop exists in the UI: answers are stored, the run stays waiting_input.
+      await sleep(200);
+      expect(analysisCalls).toBe(1);
+      const detail = await (await fetch(`${serverUrl}/api/runs/${runId}`)).json() as { run: { state: string } };
+      expect(detail.run.state).toBe("waiting_input");
       expect((await (await fetch(`${serverUrl}/api/questions`)).json() as { questions: unknown[] }).questions).toHaveLength(0);
-      expect((await github.getProjectItems(1))[0]?.status).toBe("In Progress");
+
+      const syncContext = await openCliContext(runtime);
+      try {
+        const pass = await executeSyncPass(syncContext, dependencies);
+        expect(pass.processed.some((entry) => entry.result.runId === runId && entry.result.state === "local_approval")).toBe(true);
+      } finally {
+        syncContext.database.close();
+        await syncContext.release();
+      }
+      expect(analysisCalls).toBe(2);
     } finally {
       abort.abort();
       await serverDone;

@@ -122,7 +122,9 @@ Use the wrapper from the project root just like `factory`:
 
 ```sh
 ./software-factory/bin/factory status
-./software-factory/bin/factory work --issue 1 --authorize
+./software-factory/bin/factory agent install --agent claude_code   # or codex, opencode
+# from your coding agent: ask it to list tasks and take an issue from Ready
+./software-factory/bin/factory work --issue 1 --authorize          # CLI alternative
 ./software-factory/bin/factory work --run <run-id> --confirm-preview
 ./software-factory/bin/factory approve-local --run <run-id> --actor <you>
 ```
@@ -188,13 +190,13 @@ Because imported authentication lives in `software-factory/home/`, deleting that
 credentials. The factory's own project configuration (`.factory/project.json` and
 `.factory/local.json`) is already shared through the bind-mounted project directory.
 
-The browser UI command `factory ui serve` is **not exposed through the container port mapping**
-by default: run through the wrapper it binds `127.0.0.1` inside the container. For a browser
-inbox on your host PC, use a host installation (or a host-network / explicit port-forward
-setup). All terminal question channels work directly through the wrapper without any port
-mapping: `./software-factory/bin/factory questions`,
-`./software-factory/bin/factory answer --run <id>` and
-`./software-factory/bin/factory work ... --interactive`.
+The generated agent configs in the project point at the wrapper binary, so a coding
+agent on the host can start the `factory mcp` stdio server through
+`docker exec -i` (no port mapping needed). The optional browser UI command
+`factory ui serve` is **not exposed through the container port mapping** by default:
+run through the wrapper it binds `127.0.0.1` inside the container. For a browser
+inbox on your host PC, use a host installation (or a host-network / explicit
+port-forward setup).
 
 ## Option B: native installation from zero on your host
 
@@ -317,35 +319,30 @@ and the `Todo` / `Pull Request` legacy aliases, then creates the remaining defau
 
 ### Consequences for pre-existing work items and runs
 
-- **The column mapped to `ready` is the worker's queue.** A card in any other mapped
-  stage (including the mapped `backlog` column) is not picked up merely because an old
-  local DB record has `ready_authorized_at` set. Conversely, moving a card into the
-  mapped `ready` column authorizes it for the worker even if it was never imported locally.
-- **New imports from a card in the mapped `ready` column need an acceptance checklist**
-  (`- [ ] ...`) in the GitHub issue body. If the local work item already exists (for
-  example from `intake approve` or `plan publish`), the worker uses its stored criteria. If
-  preflight or import fails, the card stays in `ready` with an idempotent explanatory comment.
-- **Active local runs are not duplicated.** If a card appears in `ready` while its local
-  work item already has an active run, the worker skips starting a second run and syncs
-  the status from the run state.
-- **`factory work --issue <n> --authorize` is still an explicit override:** even if the card
-  sits in the mapped `backlog` column, it authorizes and starts the run immediately and
-  moves the card to the mapped `in_progress` column. "Backlog is never picked up" applies
-  to the worker's automatic pickup.
-- **Runs started before this workflow (or outside it)** are not automatically adopted just
-  because a card is in a mapped `in_progress` or `review` column. Continue them with their
-  local run id (`factory work --run <run-id>`), or for an existing issue that has no local
-  run use `factory work --issue <n> --authorize`.
+- **The mapped `ready` column is a staging area, not a queue.** Nothing scans Ready:
+  cards only start when you explicitly ask your coding agent to take one
+  (`factory_take_task`) or run `factory work --issue <n> --authorize`. Moving a card
+  into Ready does not start a run by itself.
+- **Taking from Ready needs an acceptance checklist** (`- [ ] ...`) in the GitHub
+  issue body, or stored criteria on a local work item (for example from `intake
+  approve` or `plan publish`). If preflight fails, the tool returns the error in the
+  conversation and the card stays in `ready`.
+- **Active local runs are not duplicated.** Taking an issue that already has an active
+  run is refused with its run id/state; continue it with `factory_resume_run` or
+  `factory_get_status`.
+- **`factory work --issue <n> --authorize` is an explicit CLI alternative** that
+  authorizes and starts the run immediately and moves the card to `in_progress`.
+- **Runs started before this workflow (or outside it)** are not automatically adopted.
+  Continue them with their local run id (`factory work --run <run-id>` or
+  `factory_resume_run`).
 
 ### Safe procedure for an already configured repository
 
-1. **Stop `factory worker --every ...`** before touching the board, so no card in the
-   column you map to `ready` is picked up mid-migration. Commit or stash unrelated
-   repository changes so the work tree is clean.
+1. Commit or stash unrelated repository changes so the work tree is clean. There is
+   no worker loop to stop.
 2. **Check the existing columns** on GitHub and decide which one represents each factory
    stage (`backlog`, `ready`, `in_progress`, `review`, `done`). Existing columns may keep
-   any name; cards in the column you assign to `ready` become runnable when the worker
-   starts.
+   any name; nothing starts automatically from the column you assign to `ready`.
 3. **Run onboarding to record the mapping (preserving existing options):**
 
    ```sh
@@ -372,8 +369,11 @@ and the `Todo` / `Pull Request` legacy aliases, then creates the remaining defau
    the diff afterwards; commit/push the updated `status_columns` mapping when ready.
 4. Verify `.factory/project.json` contains all five `status_columns` option IDs and inspect
    which cards are in the column mapped to `ready`.
-5. Start the worker loop again: `./software-factory/bin/factory worker --every 60` for Option A
-   or `factory worker --every 60` for Option B.
+5. Install the agent MCP integration for the clients you use:
+   `factory agent install --agent claude_code,codex,opencode` (or
+   `./software-factory/bin/factory agent install --agent ...` for Option A). Then open
+   the repository in your coding agent and ask it to list the factory tasks and take
+   one from Ready.
 
 ## Project configuration reference
 
@@ -567,11 +567,13 @@ elsewhere.
 ### Local questions and Factory UI options
 
 Every run starts with a read-only analysis phase (`factory-analysis` + `grilling` +
-`domain-modeling`) that can pause with structured questions on your PC. You answer in
-the local Factory UI (`factory ui serve`, built-in worker enabled by default), with
-`factory questions` / `factory answer --run <id>`, or inline with
-`factory work ... --interactive`. The board card stays in `In Progress` and GitHub is
-not required.
+`domain-modeling`) that can pause with structured questions on your PC. The primary
+way to answer is the conversation with your coding agent (MCP tools
+`factory_wait`/`factory_get_status` return the batch, `factory_answer_questions`
+submits the answers and resumes the run). The local Factory UI (`factory ui serve`,
+no background worker), `factory questions` / `factory answer --run <id>`, and inline
+`factory work ... --interactive` remain optional secondary channels. The board card
+stays in `In Progress` and GitHub is not required.
 
 Optional settings in `.factory/project.json` (both optional; defaults shown):
 
@@ -614,9 +616,9 @@ factory sentry issues --limit 25
 `connect` discovers organization and project when the token is unambiguous and
 writes the integration into `.factory/project.json` with a credential reference in
 `.factory/local.json`. `issues` imports eligible issues as **draft** work items; they
-still need human triage and Ready authorization (move the card to `Ready` or run
-`factory ready`). `factory setup` attempts the same
-auto-connect when the token is present.
+still need human triage and explicit authorization to run (publish/move the card to
+`Ready` and ask your coding agent to take it, or run `factory ready`). `factory setup`
+attempts the same auto-connect when the token is present.
 
 ### GitHub
 
@@ -665,7 +667,8 @@ bash /path/to/software-factory/scripts/uninstall-factory.sh
 `--dry-run` only prints what was found and what would be removed. Without flags the
 script asks confirmation for each group before changing anything; `--yes` runs
 non-interactively and `--force` allows removing a running container and worktrees with
-uncommitted changes. Stop any `factory worker --every ...` or `factory ui serve` first.
+uncommitted changes. Close any open coding-agent session using the factory MCP server
+first.
 
 **What it removes (after confirmation):**
 

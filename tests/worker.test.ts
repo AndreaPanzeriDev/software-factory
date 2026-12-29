@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { describe, expect, it } from "vitest";
@@ -7,7 +7,7 @@ import { StubGitHubProvider } from "../src/adapters/github/index.js";
 import type { MergeResult, OperationContext } from "../src/adapters/github/types.js";
 import { approveLocal } from "../src/cli/run-command.js";
 import { openCliContext, type CliContext, type CliRuntime } from "../src/cli/runtime.js";
-import { executeWorkerPass } from "../src/cli/worker-command.js";
+import { executeSyncPass } from "../src/cli/worker-command.js";
 import { executeWork } from "../src/cli/work-command.js";
 import { loadConfig } from "../src/cli/runtime.js";
 import { createEnvironment, type ProcessLauncher, type StartedProcess } from "../src/environments/index.js";
@@ -171,115 +171,19 @@ async function boardStatus(fixture: Awaited<ReturnType<typeof prepared>>, issueN
   return items.find((item) => item.issueNumber === issueNumber)?.status ?? "";
 }
 
-describe("factory worker", () => {
-  it("schedules ready work items up to max_concurrent_runs and mirrors the outcome on GitHub", async () => {
+describe("factory sync pass", () => {
+  it("never picks tasks from Ready and never posts pickup comments", async () => {
     const fixture = await prepared();
     try {
-      const first = await seedReadyIssue(fixture, 1);
-      const second = await seedReadyIssue(fixture, 2);
-
-      const passOne = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(passOne.processed).toHaveLength(1);
-      expect(passOne.processed[0]).toMatchObject({
-        issueNumber: first,
-        result: { state: "local_approval", stop: "human_gate" },
-      });
-      expect(passOne.processed[0]!.comment).toEqual(expect.any(String));
-      const comments = await fixture.github.getIssueComments(first);
-      expect(comments.at(-1)!.body).toContain("local_approval");
-      expect(comments.at(-1)!.body).toContain("approve-local");
-      expect(await fixture.github.getIssueComments(second)).toHaveLength(0);
-      expect(await boardStatus(fixture, first)).toBe("In Progress");
-      expect(await boardStatus(fixture, second)).toBe("Ready");
-
-      // The first item now has an active run at a human gate and is not scheduled again.
-      const passTwo = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(passTwo.processed).toHaveLength(1);
-      expect(passTwo.processed[0]).toMatchObject({ issueNumber: second, result: { state: "local_approval" } });
-      expect(await fixture.github.getIssueComments(second)).toHaveLength(1);
-      expect(await boardStatus(fixture, second)).toBe("In Progress");
-
-      const passThree = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(passThree.processed).toHaveLength(0);
-    } finally {
-      await fixture.release();
-    }
-  });
-
-  it("ignores Backlog cards and reports invalid Ready items without leaving Ready", async () => {
-    const fixture = await prepared();
-    try {
-      const backlog = await fixture.github.createIssue({
-        title: "Backlog task",
-        body: `- [ ] ${CRITERION}`,
-      }, { run_id: "seed", idempotency_key: "seed:backlog", request_hash: "a".repeat(64) });
-      const invalid = await fixture.github.createIssue({
-        title: "Missing criteria",
-        body: "No acceptance checklist yet",
-      }, { run_id: "seed", idempotency_key: "seed:invalid", request_hash: "a".repeat(64) });
-      await fixture.github.setProjectStatus({ issueNumber: invalid.number, status: "ready" }, {
-        run_id: "seed",
-        idempotency_key: "seed:invalid:ready",
-        request_hash: "a".repeat(64),
-      });
-
-      const firstPass = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(firstPass.processed).toHaveLength(0);
-      expect(firstPass.skipped).toEqual([
-        expect.objectContaining({ issueNumber: invalid.number, code: "work_item_criteria_missing" }),
-      ]);
-      expect(await boardStatus(fixture, backlog.number)).toBe("Backlog");
-      expect(await boardStatus(fixture, invalid.number)).toBe("Ready");
-      const comments = await fixture.github.getIssueComments(invalid.number);
-      expect(comments).toHaveLength(1);
-      expect(comments[0]!.body).toContain("could not start it");
-
-      // Remaining in Ready with the same failure does not post duplicate comments.
-      const secondPass = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(secondPass.processed).toHaveLength(0);
-      expect(await fixture.github.getIssueComments(invalid.number)).toHaveLength(1);
-
-      // Fixing the issue body lets the next pass import and start it.
-      await fixture.github.updateIssue(invalid.number, {
-        body: `Ready now\n\n## Acceptance criteria\n\n- [ ] ${CRITERION}`,
-      }, { run_id: "seed", idempotency_key: "seed:invalid:fix", request_hash: "a".repeat(64) });
-      const thirdPass = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(thirdPass.processed).toHaveLength(1);
-      expect(thirdPass.processed[0]).toMatchObject({ issueNumber: invalid.number, result: { state: "local_approval" } });
-      expect(await boardStatus(fixture, invalid.number)).toBe("In Progress");
-    } finally {
-      await fixture.release();
-    }
-  });
-
-  it("uses custom mapped Status columns for the Ready queue and transitions", async () => {
-    const github = new StubGitHubProvider("example-org/portal", {
-      backlog: { name: "Ideas", optionId: "opt-backlog" },
-      ready: { name: "Queue", optionId: "opt-ready" },
-      in_progress: { name: "Doing", optionId: "opt-progress" },
-      review: { name: "In review", optionId: "opt-review" },
-      done: { name: "Shipped", optionId: "opt-done" },
-    });
-    let fixture!: Awaited<ReturnType<typeof prepared>>;
-    fixture = await prepared(github);
-    try {
-      const configPath = resolve(fixture.repositoryPath, ".factory/project.json");
-      const config = JSON.parse(await readFile(configPath, "utf8")) as { project: { github_project: { status_columns?: Record<string, string> } } };
-      config.project.github_project.status_columns = {
-        backlog: "opt-backlog",
-        ready: "opt-ready",
-        in_progress: "opt-progress",
-        review: "opt-review",
-        done: "opt-done",
-      };
-      await writeFile(configPath, JSON.stringify(config, null, 2), "utf8");
-
       const issueNumber = await seedReadyIssue(fixture, 1);
-      const pass = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(pass.processed).toHaveLength(1);
-      expect(pass.processed[0]).toMatchObject({ issueNumber, result: { state: "local_approval" } });
-      const item = (await fixture.github.getProjectItems(1))[0];
-      expect(item).toMatchObject({ status: "Doing", statusOptionId: "opt-progress" });
+      const pass = await executeSyncPass(fixture.context, fixture.dependencies);
+      expect(pass).toEqual({ processed: [], skipped: [] });
+      expect(await boardStatus(fixture, issueNumber)).toBe("Ready");
+      expect(await fixture.github.getIssueComments(issueNumber)).toHaveLength(0);
+
+      const started = await executeWork(fixture.context, { issue: issueNumber, authorize: true }, fixture.dependencies);
+      expect(started).toMatchObject({ state: "local_approval", stop: "human_gate" });
+      expect(await boardStatus(fixture, issueNumber)).toBe("In Progress");
     } finally {
       await fixture.release();
     }
@@ -292,9 +196,9 @@ describe("factory worker", () => {
     fixture = await prepared(github);
     try {
       const issueNumber = await seedReadyIssue(fixture, 1);
-      const started = await executeWorkerPass(fixture.context, fixture.dependencies);
-      expect(started.processed).toHaveLength(1);
-      runId = started.processed[0]!.result.runId;
+      const started = await executeWork(fixture.context, { issue: issueNumber, authorize: true }, fixture.dependencies);
+      expect(started.state).toBe("local_approval");
+      runId = started.runId;
       expect(await boardStatus(fixture, issueNumber)).toBe("In Progress");
 
       await approveLocal(fixture.context, runId, "user-1");
@@ -307,7 +211,7 @@ describe("factory worker", () => {
       const mergeSha = await mergeFeatureIntoRemoteMaster(fixture.workspace.root, `factory/${runId}`);
       fixture.github.simulateHumanMerge(run.masterPrNumber!, mergeSha);
 
-      const completed = await executeWorkerPass(fixture.context, fixture.dependencies);
+      const completed = await executeSyncPass(fixture.context, fixture.dependencies);
       expect(completed.processed).toHaveLength(1);
       expect(completed.processed[0]).toMatchObject({ issueNumber, result: { state: "done", stop: "completed" } });
       expect(fixture.context.repository.getRun(runId)).toMatchObject({ state: "done", mergeCommitSha: mergeSha });
